@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -399,6 +400,8 @@ func (h *InstancesHandler) buildInstanceResponse(ctx context.Context, instance *
 		Capabilities:              models.FilesystemCapabilitiesOf(instance),
 		PublicPeerAddress:         instance.PublicPeerAddress,
 		ResolvedPublicPeerAddress: h.resolvedPublicPeerAddress(ctx, instance, healthy),
+		TransferStreams:           instance.TransferStreams,
+		SSHConnections:            instance.SSHConnections,
 
 		ReannounceSettings: h.getReannounceSettingsPayload(ctx, instance.ID)}
 
@@ -448,6 +451,8 @@ func (h *InstancesHandler) buildQuickInstanceResponse(instance *models.Instance)
 		FilesystemMode:           string(models.FilesystemAccessMode(instance)),
 		Capabilities:             models.FilesystemCapabilitiesOf(instance),
 		PublicPeerAddress:        instance.PublicPeerAddress,
+		TransferStreams:          instance.TransferStreams,
+		SSHConnections:           instance.SSHConnections,
 	}
 }
 
@@ -467,6 +472,10 @@ func (h *InstancesHandler) resolvedPublicPeerAddress(ctx context.Context, instan
 		log.Debug().Err(err).Int("instanceID", instance.ID).Msg("Failed to work out the public peer address")
 	}
 	return address
+}
+
+func inRange(value *int, most int) bool {
+	return value == nil || *value >= 1 && *value <= most
 }
 
 func validPublicPeerAddress(address string) bool {
@@ -571,6 +580,8 @@ type UpdateInstanceRequest struct {
 	FallbackToRegularMode    *bool                              `json:"fallbackToRegularMode,omitempty"`
 	ReannounceSettings       *InstanceReannounceSettingsPayload `json:"reannounceSettings,omitempty"`
 	PublicPeerAddress        *string                            `json:"publicPeerAddress,omitempty"`
+	TransferStreams          *int                               `json:"transferStreams,omitempty"`
+	SSHConnections           *int                               `json:"sshConnections,omitempty"`
 }
 
 type UpdateInstanceStatusRequest struct {
@@ -608,6 +619,8 @@ type InstanceResponse struct {
 	ReannounceSettings        InstanceReannounceSettingsPayload `json:"reannounceSettings"`
 	PublicPeerAddress         string                            `json:"publicPeerAddress"`
 	ResolvedPublicPeerAddress string                            `json:"resolvedPublicPeerAddress"`
+	TransferStreams           int                               `json:"transferStreams"`
+	SSHConnections            int                               `json:"sshConnections"`
 }
 
 func sshTierField(instance *models.Instance) string {
@@ -825,6 +838,16 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if !inRange(req.TransferStreams, models.MaxTransferStreams) {
+		RespondError(w, http.StatusBadRequest, fmt.Sprintf("Transfer streams must be from 1 to %d", models.MaxTransferStreams))
+		return
+	}
+
+	if !inRange(req.SSHConnections, models.MaxSSHConnections) {
+		RespondError(w, http.StatusBadRequest, fmt.Sprintf("SSH connections must be from 1 to %d", models.MaxSSHConnections))
+		return
+	}
+
 	existingInstance, err := h.instanceStore.Get(r.Context(), instanceID)
 	if err != nil {
 		if errors.Is(err, models.ErrInstanceNotFound) {
@@ -863,6 +886,8 @@ func (h *InstancesHandler) UpdateInstance(w http.ResponseWriter, r *http.Request
 		UseReflinks:              req.UseReflinks,
 		FallbackToRegularMode:    req.FallbackToRegularMode,
 		PublicPeerAddress:        req.PublicPeerAddress,
+		TransferStreams:          req.TransferStreams,
+		SSHConnections:           req.SSHConnections,
 	}
 	instance, err := h.instanceStore.Update(r.Context(), instanceID, req.Name, req.Host, req.Username, req.Password, req.BasicUsername, req.BasicPassword, updateParams, req.APIKey)
 	if err != nil {

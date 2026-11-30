@@ -10,6 +10,7 @@ import { toast } from "sonner"
 
 import { MigrationHint } from "@/components/instances/MigrationHint"
 import { PublicPeerAddressField } from "@/components/instances/PublicPeerAddressField"
+import { StreamCountField } from "@/components/instances/StreamCountField"
 import { Editor } from "@/components/kit/Editor"
 import { Field } from "@/components/kit/Field"
 import { SwitchRow } from "@/components/kit/SwitchRow"
@@ -18,7 +19,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useInstances } from "@/hooks/useInstances"
 import { formatErrorMessage } from "@/lib/format-error-message"
 import { DEFAULT_REANNOUNCE_SETTINGS, instanceUrlSchema } from "@/lib/instance-validation"
-import type { Instance, InstanceFormData } from "@/types"
+import { MAX_SSH_CONNECTIONS, MAX_TRANSFER_STREAMS, type Instance, type InstanceFormData } from "@/types"
 
 type InstanceAuthType = "none" | "usernamePassword" | "apiKey"
 
@@ -49,6 +50,8 @@ function getInstanceFormDefaults(instance?: Instance): InstanceFormData {
     hasLocalFilesystemAccess: instance?.hasLocalFilesystemAccess ?? false,
     reannounceSettings: instance?.reannounceSettings ?? DEFAULT_REANNOUNCE_SETTINGS,
     publicPeerAddress: instance?.publicPeerAddress ?? "",
+    transferStreams: instance?.transferStreams,
+    sshConnections: instance?.sshConnections,
   }
 }
 
@@ -134,6 +137,8 @@ export function InstanceForm({ open, onOpenChange, instance, onSuccess }: Instan
   }
   const shownError = (meta: { isTouched: boolean; errors: unknown[] }) =>
     meta.isTouched && meta.errors[0] ? String(meta.errors[0]) : undefined
+  const countError = (value: number | undefined, max: number) =>
+    value !== undefined && Number.isInteger(value) && value >= 1 && value <= max ? undefined : t("transferStreams.outOfRange", { max })
 
   return (
     <Editor
@@ -377,6 +382,43 @@ export function InstanceForm({ open, onOpenChange, instance, onSuccess }: Instan
               />
             )}
           </form.Field>
+        )}
+
+        {instance?.filesystemMode === "remote" && (
+          <>
+            <form.Field
+              name="transferStreams"
+              validators={{ onChange: ({ value }) => countError(value, MAX_TRANSFER_STREAMS) }}
+            >
+              {(field) => (
+                <StreamCountField
+                  label={t("transferStreams.streamsLabel")}
+                  help={t("transferStreams.streamsDescription")}
+                  max={MAX_TRANSFER_STREAMS}
+                  value={field.state.value}
+                  error={shownError(field.state.meta)}
+                  onBlur={field.handleBlur}
+                  onChange={field.handleChange}
+                />
+              )}
+            </form.Field>
+            <form.Field
+              name="sshConnections"
+              validators={{ onChange: ({ value }) => countError(value, MAX_SSH_CONNECTIONS) }}
+            >
+              {(field) => (
+                <StreamCountField
+                  label={t("transferStreams.connectionsLabel")}
+                  help={t("transferStreams.connectionsDescription")}
+                  max={MAX_SSH_CONNECTIONS}
+                  value={field.state.value}
+                  error={shownError(field.state.meta)}
+                  onBlur={field.handleBlur}
+                  onChange={field.handleChange}
+                />
+              )}
+            </form.Field>
+          </>
         )}
       </div>
     </Editor>

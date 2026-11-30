@@ -84,6 +84,9 @@ type Server struct {
 	mu             sync.Mutex
 	latency        time.Duration
 	maxConns       int
+	maxSessions    int
+	openSessions   int
+	arrivals       [opCount][]time.Time
 	fsync          bool
 	stderr         int
 	sftpMode       SFTPMode
@@ -192,6 +195,12 @@ func (s *Server) Channels() int {
 	return s.channels
 }
 
+func (s *Server) OpenSessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.openSessions
+}
+
 func (s *Server) Keepalives() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -277,7 +286,7 @@ func (s *Server) serve(conn net.Conn, config *ssh.ServerConfig) {
 		if opened > 1 && s.execMode() == ExecStallOpen {
 			continue
 		}
-		if open.Load() > 0 && s.execMode() == ExecOneSession {
+		if s.full(int(open.Load())) {
 			_ = newChannel.Reject(ssh.Prohibited, "open failed")
 			continue
 		}
@@ -297,13 +306,19 @@ func (s *Server) serve(conn net.Conn, config *ssh.ServerConfig) {
 
 		open.Add(1)
 		s.mu.Lock()
+		s.openSessions++
 		for _, waiter := range s.sessionWaiters {
 			close(waiter)
 		}
 		s.sessionWaiters = nil
 		s.mu.Unlock()
 		sessions.Go(func() {
-			defer open.Add(-1)
+			defer func() {
+				open.Add(-1)
+				s.mu.Lock()
+				s.openSessions--
+				s.mu.Unlock()
+			}()
 			s.handleSession(sshConn, channel, requests, stalled)
 		})
 	}
@@ -337,7 +352,7 @@ func (s *Server) handleSession(conn *ssh.ServerConn, channel ssh.Channel, reques
 			_ = req.Reply(true, nil)
 			switch mode {
 			case SFTPStall:
-				<-stalled
+				_, _ = io.Copy(io.Discard, channel)
 			case SFTPStallReadDir, SFTPStatEOF, SFTPRefuseRemove, SFTPStatVFS, SFTPRefuseLinkAndLstat:
 				s.serveInMemSFTP(channel, mode)
 			default:
@@ -598,6 +613,22 @@ func (s *Server) SetMaxConnections(n int) {
 	s.mu.Unlock()
 }
 
+func (s *Server) SetMaxSessions(n int) {
+	s.mu.Lock()
+	s.maxSessions = n
+	s.mu.Unlock()
+}
+
+func (s *Server) full(open int) bool {
+	s.mu.Lock()
+	limit := s.maxSessions
+	s.mu.Unlock()
+	if s.execMode() == ExecOneSession {
+		limit = 1
+	}
+	return limit > 0 && open >= limit
+}
+
 func (s *Server) SetFsync(advertise bool) {
 	s.mu.Lock()
 	s.fsync = advertise
@@ -739,7 +770,10 @@ func (t *requestCutter) Read(p []byte) (int, error) {
 	if t.readRequestType(p[:n]) {
 		t.server.requested()
 		if p[0] == fxpRead {
-			t.server.read(t.conn, p[:n])
+			t.server.read(t.conn, t.Channel, p[:n])
+		}
+		if op, ok := opOf(p[0]); ok {
+			t.server.arrived(op)
 		}
 		switch t.mode() {
 		case SFTPHoldNextMutation:
@@ -773,14 +807,62 @@ type ReadRange struct {
 }
 
 type readKey struct {
-	conn   *ssh.ServerConn
-	handle string
+	channel ssh.Channel
+	handle  string
 }
 
 const (
-	fxpRead  = 5
-	fxpWrite = 6
+	fxpOpen   = 3
+	fxpRead   = 5
+	fxpWrite  = 6
+	fxpLstat  = 7
+	fxpRemove = 13
+	fxpStat   = 17
 )
+
+type Op int
+
+const (
+	OpStat Op = iota
+	OpLstat
+	OpOpen
+	OpRemove
+	opCount
+)
+
+func opOf(packetType byte) (Op, bool) {
+	switch packetType {
+	case fxpStat:
+		return OpStat, true
+	case fxpLstat:
+		return OpLstat, true
+	case fxpOpen:
+		return OpOpen, true
+	case fxpRemove:
+		return OpRemove, true
+	}
+	return 0, false
+}
+
+func (s *Server) arrived(op Op) {
+	s.mu.Lock()
+	s.arrivals[op] = append(s.arrivals[op], time.Now())
+	s.mu.Unlock()
+}
+
+func (s *Server) MaxAtOnce(op Op) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	times := slices.SortedFunc(slices.Values(s.arrivals[op]), func(a, b time.Time) int { return a.Compare(b) })
+	most := 0
+	for i, first := 0, 0; i < len(times); i++ {
+		for times[i].Sub(times[first]) > s.latency/2 {
+			first++
+		}
+		most = max(most, i-first+1)
+	}
+	return most
+}
 
 func (s *Server) ReadRanges() []ReadRange {
 	s.mu.Lock()
@@ -788,7 +870,7 @@ func (s *Server) ReadRanges() []ReadRange {
 	return slices.Clone(s.reads)
 }
 
-func (s *Server) read(conn *ssh.ServerConn, body []byte) {
+func (s *Server) read(conn *ssh.ServerConn, channel ssh.Channel, body []byte) {
 	if len(body) < 9 {
 		return
 	}
@@ -799,7 +881,7 @@ func (s *Server) read(conn *ssh.ServerConn, body []byte) {
 	}
 	offset := int64(binary.BigEndian.Uint64(rest[handleLen:]))
 	end := offset + int64(binary.BigEndian.Uint32(rest[handleLen+8:]))
-	key := readKey{conn: conn, handle: string(rest[:handleLen])}
+	key := readKey{channel: channel, handle: string(rest[:handleLen])}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

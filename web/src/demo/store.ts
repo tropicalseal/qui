@@ -1072,6 +1072,8 @@ export function createStore(options: { seed?: number; counts?: [number, number] 
         hardlinkDirPreset: "flat",
         useReflinks: false,
         fallbackToRegularMode: true,
+        transferStreams: 4,
+        sshConnections: 4,
         sortOrder: i,
         isActive: true,
         reannounceSettings: {

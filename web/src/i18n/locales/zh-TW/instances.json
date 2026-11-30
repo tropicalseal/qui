@@ -2157,6 +2157,13 @@
     "noResolvedAddress": "qui 暫時無法判斷位址",
     "description": "其他 BitTorrent 用戶端連到此 qBittorrent 所用的位址和連接埠，用於轉移和分享。留空則每次使用時由 qui 從 qBittorrent 推斷位址。當 qBittorrent 在 Docker 中執行或位於 NAT 之後時，請設定此項。"
   },
+  "transferStreams": {
+    "streamsLabel": "轉移串流數",
+    "streamsDescription": "qui 透過 SSH 同時複製、進出此執行個體的轉移分塊數量。串流越多，越能填滿往返時間長的高速連線，複製時也佔用越多記憶體。",
+    "connectionsLabel": "SSH 連線數",
+    "connectionsDescription": "qui 為這些串流向此執行個體最多開啟的 SSH 登入數。每個連線各自佔一份網路頻寬，並在伺服器上各用一個 CPU 核心。超出此數的串流共用這些連線。當主機限制或標記登入時，請調低此值。",
+    "outOfRange": "請輸入 1 到 {{max}} 之間的整數"
+  },
   "mark": {
     "picker": {
       "title": "{{name}} 的圖示",

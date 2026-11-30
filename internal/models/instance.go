@@ -47,7 +47,15 @@ type Instance struct {
 	SSHHardlink         *bool   `json:"-"`
 
 	PublicPeerAddress string `json:"-"`
+
+	TransferStreams int `json:"-"`
+	SSHConnections  int `json:"-"`
 }
+
+const (
+	MaxTransferStreams = 32
+	MaxSSHConnections  = 8
+)
 
 func (i Instance) MarshalJSON() ([]byte, error) {
 	return json.Marshal(&struct {
@@ -383,7 +391,7 @@ func (s *InstanceStore) Create(ctx context.Context, name, rawHost, username, pas
 	return instance, nil
 }
 
-const instanceViewColumns = `id, name, host, username, password_encrypted, api_key_encrypted, basic_username, basic_password_encrypted, tls_skip_verify, sort_order, is_active, has_local_filesystem_access, use_hardlinks, hardlink_base_dir, hardlink_dir_preset, use_reflinks, fallback_to_regular_mode, ssh_host, ssh_port, ssh_username, ssh_key_encrypted, ssh_host_key_encrypted, ssh_tier, ssh_hardlink, public_peer_address`
+const instanceViewColumns = `id, name, host, username, password_encrypted, api_key_encrypted, basic_username, basic_password_encrypted, tls_skip_verify, sort_order, is_active, has_local_filesystem_access, use_hardlinks, hardlink_base_dir, hardlink_dir_preset, use_reflinks, fallback_to_regular_mode, ssh_host, ssh_port, ssh_username, ssh_key_encrypted, ssh_host_key_encrypted, ssh_tier, ssh_hardlink, public_peer_address, transfer_streams, ssh_connections`
 
 func scanInstance(scan func(dest ...any) error) (*Instance, error) {
 	var instanceID int
@@ -398,6 +406,7 @@ func scanInstance(scan func(dest ...any) error) (*Instance, error) {
 	var sshKeyEncrypted, sshHostKeyEncrypted, sshTier string
 	var sshHardlink sql.NullBool
 	var publicPeerAddress string
+	var transferStreams, sshConnections int
 
 	err := scan(
 		&instanceID, &name, &host, &username,
@@ -410,6 +419,7 @@ func scanInstance(scan func(dest ...any) error) (*Instance, error) {
 		&sshHost, &sshPort, &sshUsername,
 		&sshKeyEncrypted, &sshHostKeyEncrypted, &sshTier, &sshHardlink,
 		&publicPeerAddress,
+		&transferStreams, &sshConnections,
 	)
 	if err != nil {
 		return nil, err
@@ -438,6 +448,8 @@ func scanInstance(scan func(dest ...any) error) (*Instance, error) {
 		SSHHostKeyEncrypted:      sshHostKeyEncrypted,
 		SSHTier:                  SSHTier(sshTier),
 		PublicPeerAddress:        publicPeerAddress,
+		TransferStreams:          transferStreams,
+		SSHConnections:           sshConnections,
 	}
 	if sshHardlink.Valid {
 		instance.SSHHardlink = &sshHardlink.Bool
@@ -507,6 +519,8 @@ type InstanceUpdateParams struct {
 	UseReflinks              *bool
 	FallbackToRegularMode    *bool
 	PublicPeerAddress        *string
+	TransferStreams          *int
+	SSHConnections           *int
 }
 
 func (s *InstanceStore) Update(ctx context.Context, id int, name, rawHost, username, password string, basicUsername, basicPassword *string, params *InstanceUpdateParams, apiKey ...*string) (*Instance, error) {
@@ -682,6 +696,12 @@ func (params *InstanceUpdateParams) setColumns(q *instanceUpdateQuery) {
 	}
 	if params.PublicPeerAddress != nil {
 		q.set("public_peer_address", *params.PublicPeerAddress)
+	}
+	if params.TransferStreams != nil {
+		q.set("transfer_streams", *params.TransferStreams)
+	}
+	if params.SSHConnections != nil {
+		q.set("ssh_connections", *params.SSHConnections)
 	}
 }
 

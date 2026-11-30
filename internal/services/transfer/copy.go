@@ -19,14 +19,14 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/models"
 )
 
 const incompleteExt = ".!qB"
 
 const (
-	maxConnections = 4
-	minRange       = 1 << 20
-	maxFiles       = 128
+	minRange = 1 << 20
+	maxFiles = 128
 )
 
 type open struct {
@@ -54,7 +54,7 @@ type copier struct {
 	j              *job
 	source, target string
 	files          chan struct{}
-	window         int64
+	work           work
 
 	mu     sync.Mutex
 	checks sync.Mutex
@@ -63,6 +63,7 @@ type copier struct {
 type stream struct {
 	c         *copier
 	src       fsops.Backend
+	dst       fsops.Root
 	buf       []byte
 	reads     map[string]*reading
 	open      map[*groupFile]*open
@@ -132,16 +133,11 @@ func (j *job) copy(ctx context.Context) error {
 	if err := c.create(ctx, tasks); err != nil {
 		return err
 	}
-	c.window = j.svc.deps.Config.ReadBytes / int64(len(conns))
-	queue := make(chan task, len(tasks))
-	for _, t := range tasks {
-		queue <- t
-	}
-	close(queue)
+	c.work.queue = tasks
 	g, streamCtx := errgroup.WithContext(ctx)
-	for _, src := range conns {
-		s := &stream{c: c, src: src, reads: map[string]*reading{}, open: map[*groupFile]*open{}, dirty: map[*groupFile]struct{}{}, confirmed: true}
-		g.Go(func() error { return s.run(streamCtx, queue) })
+	for _, conn := range conns {
+		s := &stream{c: c, src: conn.src, dst: conn.dst, reads: map[string]*reading{}, open: map[*groupFile]*open{}, dirty: map[*groupFile]struct{}{}, confirmed: true}
+		g.Go(func() error { return s.run(streamCtx) })
 	}
 	if err := g.Wait(); err != nil {
 		return err
@@ -191,8 +187,29 @@ func split(runs []task, total int64, n int) []task {
 	return out
 }
 
-func (c *copier) connections(ctx context.Context, total int64) ([]fsops.Backend, error) {
-	want := int(min(max((total+minRange-1)/minRange, 1), maxConnections))
+type ends struct {
+	src fsops.Backend
+	dst fsops.Root
+}
+
+func (c *copier) connections(ctx context.Context, total int64) ([]ends, error) {
+	want := int(min(max((total+minRange-1)/minRange, 1), models.MaxTransferStreams))
+	srcs, err := c.sources(ctx, want)
+	if err != nil {
+		return nil, err
+	}
+	dsts, err := c.targets(ctx, want)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ends, max(len(srcs), len(dsts)))
+	for i := range out {
+		out[i] = ends{src: srcs[i%len(srcs)], dst: dsts[i%len(dsts)]}
+	}
+	return out, nil
+}
+
+func (c *copier) sources(ctx context.Context, want int) ([]fsops.Backend, error) {
 	connector, ok := c.j.srcFiles.(fsops.Connector)
 	if !ok || want == 1 {
 		return []fsops.Backend{c.j.srcFiles}, nil
@@ -202,6 +219,38 @@ func (c *copier) connections(ctx context.Context, total int64) ([]fsops.Backend,
 		return nil, temporary("qui cannot read the files on %s: %w", c.source, err)
 	}
 	return conns, nil
+}
+
+func (c *copier) targets(ctx context.Context, want int) ([]fsops.Root, error) {
+	connector, ok := c.j.dstFiles.(fsops.Connector)
+	if !ok || want == 1 {
+		return []fsops.Root{c.j.root}, nil
+	}
+	conns, err := connector.Connections(ctx, want)
+	if err != nil {
+		return nil, temporary("qui cannot write on %s: %w", c.target, targetError{err})
+	}
+	openers := make([]fsops.RootOpener, len(conns))
+	for i, conn := range conns {
+		opener, ok := conn.(fsops.RootOpener)
+		if !ok {
+			return []fsops.Root{c.j.root}, nil
+		}
+		openers[i] = opener
+	}
+	roots := make([]fsops.Root, len(openers))
+	g, openCtx := errgroup.WithContext(ctx)
+	for i, opener := range openers {
+		g.Go(func() error {
+			root, err := opener.OpenRoot(openCtx, c.j.rootDir)
+			roots[i] = root
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, temporary("qui cannot open the save path %s on %s: %w", c.j.rootDir, c.target, targetError{err})
+	}
+	return roots, nil
 }
 
 func (c *copier) create(ctx context.Context, tasks []task) error {
@@ -215,46 +264,84 @@ func (c *copier) create(ctx context.Context, tasks []task) error {
 			}
 		}
 	}
+	var missing []*groupFile
 	for _, f := range c.j.files {
 		if _, made := c.j.made[f]; made || f.onTarget || f.size > 0 && !written[f] {
 			continue
 		}
-		if err := c.j.createTemp(ctx, f); err != nil {
-			return err
-		}
+		missing = append(missing, f)
 	}
-	return nil
+	return c.j.createTemps(ctx, missing)
+}
+
+type madeTemp struct {
+	retaken, lost, created, flushed, confirmed bool
+	err                                        error
 }
 
 func (j *job) createTemp(ctx context.Context, f *groupFile) error {
+	return j.createTemps(ctx, []*groupFile{f})
+}
+
+func (j *job) createTemps(ctx context.Context, files []*groupFile) error {
+	made := make([]madeTemp, len(files))
+	_ = atOnce(len(files), func(i int) error {
+		made[i] = j.makeTemp(ctx, files[i])
+		return nil
+	})
+	errs := make([]error, len(files))
+	for i, f := range files {
+		m, name := made[i], j.tempName(f.rel)
+		if m.retaken {
+			delete(j.unanswered, name)
+		}
+		if m.lost {
+			j.unanswered[name] = true
+		}
+		if m.created {
+			j.made[f] = 0
+		}
+		errs[i] = m.err
+		if m.flushed {
+			errs[i] = cmp.Or(j.recordFlush(ctx, m.confirmed), m.err)
+		}
+	}
+	return cmp.Or(errs...)
+}
+
+func (j *job) makeTemp(ctx context.Context, f *groupFile) madeTemp {
+	var m madeTemp
 	name := j.tempName(f.rel)
-	if err := j.retake(ctx, name); err != nil {
-		return err
+	if j.unanswered[name] {
+		if err := j.root.Remove(ctx, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			m.err = temporary("qui cannot remove %s on %s: %w", name, j.target.Name, targetError{err})
+			return m
+		}
+		m.retaken = true
 	}
 	w, err := j.root.Create(ctx, name)
 	if errors.Is(err, fsops.ErrConnectionLost) {
-		j.unanswered[name] = true
-		return temporary("qui cannot create %s on %s: %w", name, j.target.Name, targetError{err})
+		m.lost, m.err = true, temporary("qui cannot create %s on %s: %w", name, j.target.Name, targetError{err})
+		return m
 	}
 	if err != nil {
-		return permanent("qui cannot create %s on %s: %v", name, j.target.Name, err)
+		m.err = permanent("qui cannot create %s on %s: %v", name, j.target.Name, err)
+		return m
 	}
-	j.made[f] = 0
+	m.created = true
 	if f.size == 0 {
 		confirmed, err := w.Flush()
 		if err != nil {
 			_ = w.Close()
-			return temporary("qui cannot flush %s on %s: %w", f.rel, j.target.Name, targetError{err})
+			m.err = temporary("qui cannot flush %s on %s: %w", f.rel, j.target.Name, targetError{err})
+			return m
 		}
-		if err := j.recordFlush(ctx, confirmed); err != nil {
-			_ = w.Close()
-			return err
-		}
+		m.flushed, m.confirmed = true, confirmed
 	}
 	if err := w.Close(); err != nil {
-		return temporary("qui cannot close %s on %s: %w", f.rel, j.target.Name, targetError{err})
+		m.err = temporary("qui cannot close %s on %s: %w", f.rel, j.target.Name, targetError{err})
 	}
-	return nil
+	return m
 }
 
 func (j *job) retake(ctx context.Context, name string) error {
@@ -306,50 +393,61 @@ func (c *copier) check(ctx context.Context) error {
 	return c.j.checkSource(ctx)
 }
 
-func (s *stream) run(ctx context.Context, tasks <-chan task) error {
-	for t := range tasks {
-		err := s.task(ctx, t)
+func (s *stream) run(ctx context.Context) error {
+	for {
+		sp := s.c.take()
+		if sp == nil {
+			return nil
+		}
+		err := s.task(ctx, sp)
+		s.c.done(sp)
 		s.close()
 		if err != nil {
 			return err
 		}
 	}
-	return nil
 }
 
-func (s *stream) task(ctx context.Context, t task) error {
-	info := t.p.src.info
-	window := max(1, int(s.c.window/info.PieceLength))
-	for from := t.from; from < t.to; from += window {
+func (s *stream) task(ctx context.Context, sp *span) error {
+	p := sp.p
+	info := p.src.info
+	window := s.c.window(p)
+	for {
+		from, to, ok := sp.claim(window)
+		if !ok {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		to := min(from+window, t.to)
 		start := int64(from) * info.PieceLength
 		end := min(int64(to)*info.PieceLength, info.TotalLength())
 		if int64(cap(s.buf)) < end-start {
 			s.buf = make([]byte, end-start)
 		}
 		data := s.buf[:end-start]
-		if err := s.read(ctx, t.p, start, data); err != nil {
+		if err := s.read(ctx, p, start, data); err != nil {
 			return err
 		}
 		for piece := from; piece < to; piece++ {
 			at := int64(piece)*info.PieceLength - start
-			if err := s.checkPiece(t.p, piece, data[at:min(at+info.PieceLength, end-start)]); err != nil {
+			if err := s.checkPiece(p, piece, data[at:min(at+info.PieceLength, end-start)]); err != nil {
 				return err
 			}
 		}
-		if err := s.writeWindow(ctx, t.p, from, to, data); err != nil {
+		if err := s.writeWindow(ctx, p, from, to, data); err != nil {
 			return err
 		}
-		if s.written >= s.c.j.svc.deps.Config.FlushBytes || to == t.to {
+		if s.written >= s.c.j.svc.deps.Config.FlushBytes {
 			if err := s.checkpoint(ctx); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	if len(s.pending) == 0 {
+		return nil
+	}
+	return s.checkpoint(ctx)
 }
 
 func (s *stream) read(ctx context.Context, p *part, start int64, data []byte) error {
@@ -494,9 +592,9 @@ func (s *stream) writer(ctx context.Context, f *groupFile, offset int64) (*open,
 	}
 	if o == nil {
 		name := s.c.j.tempName(f.rel)
-		w, err := s.c.j.root.OpenWrite(ctx, name, offset)
+		w, err := s.dst.OpenWrite(ctx, name, offset)
 		if errors.Is(err, fs.ErrNotExist) {
-			w, err = s.c.j.root.OpenWrite(ctx, name+incompleteExt, offset)
+			w, err = s.dst.OpenWrite(ctx, name+incompleteExt, offset)
 		}
 		if err != nil {
 			return nil, temporary("qui cannot open %s on %s: %w", name, s.c.target, targetError{err})
@@ -554,7 +652,8 @@ func (s *stream) close() {
 
 func (j *job) checkSourceSizes(ctx context.Context) error {
 	paths := j.srcFiles.Paths()
-	for _, f := range j.files {
+	return atOnce(len(j.files), func(i int) error {
+		f := j.files[i]
 		info, err := j.srcFiles.Lstat(ctx, paths.Join(f.owner.src.torrent.SavePath, paths.FromSlash(f.name)))
 		if err != nil {
 			return temporary("qui cannot read %s on %s: %w", f.name, j.source.Name, err)
@@ -562,8 +661,8 @@ func (j *job) checkSourceSizes(ctx context.Context) error {
 		if info.Size != f.size {
 			return sourceChanged("the file " + f.name + " changed its size")
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (p *part) allProven() bool {

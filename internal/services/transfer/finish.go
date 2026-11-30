@@ -244,14 +244,13 @@ func (j *job) putInPlace(ctx context.Context, again bool) error {
 	if j.blind {
 		return nil
 	}
+	var missing []string
 	for _, f := range j.files {
 		if !f.onTarget {
-			if err := j.placeFile(ctx, f.rel, again); err != nil {
-				return err
-			}
+			missing = append(missing, f.rel)
 		}
 	}
-	return nil
+	return atOnce(len(missing), func(i int) error { return j.placeFile(ctx, missing[i], again) })
 }
 
 func (j *job) placeFile(ctx context.Context, name string, again bool) error {
@@ -809,29 +808,49 @@ func (j *job) hostKeyPin(inst *models.Instance) []byte {
 
 func (j *job) removeSourceFiles(ctx context.Context) {
 	paths := j.srcFiles.Paths()
-	folders := map[string]struct{}{}
+	var copied []*groupFile
 	var kept, notCopied int64
 	for _, f := range j.files {
 		if f.onTarget {
 			notCopied += f.size
 			continue
 		}
-		saveRoot := paths.Clean(f.owner.SourceSavePath)
-		p := paths.Join(saveRoot, paths.FromSlash(f.name))
-		info, err := j.srcFiles.Lstat(ctx, p)
-		if errors.Is(err, fs.ErrNotExist) {
+		copied = append(copied, f)
+	}
+	type removal struct {
+		path, saveRoot string
+		removed, kept  bool
+		err            error
+	}
+	removals := make([]removal, len(copied))
+	_ = atOnce(len(copied), func(i int) error {
+		f := copied[i]
+		r := removal{saveRoot: paths.Clean(f.owner.SourceSavePath)}
+		r.path = paths.Join(r.saveRoot, paths.FromSlash(f.name))
+		info, err := j.srcFiles.Lstat(ctx, r.path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil || info.IsDir || info.Size != f.size:
+			r.kept = true
+		default:
+			r.err = j.srcFiles.Remove(ctx, r.path, fsops.RemoveOptions{})
+			r.removed, r.kept = r.err == nil, r.err != nil
+		}
+		removals[i] = r
+		return nil
+	})
+	folders := map[string]struct{}{}
+	for i, r := range removals {
+		if r.err != nil {
+			j.logf("qui could not remove %s on %s: %v", copied[i].name, j.source.Name, r.err)
+		}
+		if r.kept {
+			kept += copied[i].size
+		}
+		if !r.removed {
 			continue
 		}
-		if err != nil || info.IsDir || info.Size != f.size {
-			kept += f.size
-			continue
-		}
-		if err := j.srcFiles.Remove(ctx, p, fsops.RemoveOptions{}); err != nil {
-			j.logf("qui could not remove %s on %s: %v", f.name, j.source.Name, err)
-			kept += f.size
-			continue
-		}
-		for dir := paths.Dir(p); dir != saveRoot && len(dir) > len(saveRoot); dir = paths.Dir(dir) {
+		for dir := paths.Dir(r.path); dir != r.saveRoot && len(dir) > len(r.saveRoot); dir = paths.Dir(dir) {
 			folders[dir] = struct{}{}
 		}
 	}

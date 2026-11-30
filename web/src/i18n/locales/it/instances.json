@@ -2193,6 +2193,13 @@
     "noResolvedAddress": "qui non riesce ancora a determinare un indirizzo",
     "description": "L'indirizzo e la porta con cui gli altri client BitTorrent raggiungono questo qBittorrent, per Trasferimenti e Condivisioni. Lascia vuoto per usare l'indirizzo che qui ricava da qBittorrent a ogni utilizzo. Impostalo quando qBittorrent gira in Docker o dietro NAT."
   },
+  "transferStreams": {
+    "streamsLabel": "Flussi di trasferimento",
+    "streamsDescription": "Quante parti di un Trasferimento verso o da questa istanza qui copia insieme via SSH. Più flussi riempiono un collegamento veloce con un tempo di andata e ritorno lungo, e usano più memoria mentre copiano.",
+    "connectionsLabel": "Connessioni SSH",
+    "connectionsDescription": "Quanti accessi SSH qui apre al massimo verso questa istanza per i flussi. Ogni connessione ha la sua parte di rete e il suo core CPU sul server. I flussi oltre questo numero condividono le connessioni. Abbassalo quando l'host limita o segnala gli accessi.",
+    "outOfRange": "Inserisci un numero intero da 1 a {{max}}"
+  },
   "mark": {
     "picker": {
       "title": "Icona di {{name}}",

@@ -81,7 +81,7 @@ func instanceAt(t *testing.T, addr string) *models.Instance {
 	port, err := strconv.Atoi(portText)
 	require.NoError(t, err)
 
-	return &models.Instance{ID: 1, SSHHost: host, SSHPort: port, SSHUsername: "qui"}
+	return &models.Instance{ID: 1, SSHHost: host, SSHPort: port, SSHUsername: "qui", TransferStreams: 4, SSHConnections: 4}
 }
 
 func dialerFor(pin []byte) *Dialer {

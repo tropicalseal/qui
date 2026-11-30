@@ -461,11 +461,13 @@ instances.id
 instances.is_active
 instances.name_id
 instances.sort_order
+instances.ssh_connections
 instances.ssh_hardlink
 instances.ssh_host_key_encrypted
 instances.ssh_port
 instances.ssh_tier
 instances.tls_skip_verify
+instances.transfer_streams
 instances.use_hardlinks
 instances.use_reflinks
 licenses.activated_at

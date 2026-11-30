@@ -71,7 +71,8 @@ func newBackendWithKey(t *testing.T, hostKey ssh.Signer, pin []byte) (*Backend, 
 	port, err := strconv.Atoi(portText)
 	require.NoError(t, err)
 
-	inst := &models.Instance{ID: 1, SSHHost: host, SSHPort: port, SSHUsername: "qui", SSHKeyEncrypted: "enc-v1", SSHHostKeyEncrypted: "enc-v1"}
+	inst := &models.Instance{ID: 1, SSHHost: host, SSHPort: port, SSHUsername: "qui", SSHKeyEncrypted: "enc-v1", SSHHostKeyEncrypted: "enc-v1",
+		TransferStreams: 4, SSHConnections: 4}
 	pool := sshpool.NewPool(sshpool.NewDialer(fakeCreds{
 		key:  sshtest.PrivateKey(""),
 		pin:  pin,

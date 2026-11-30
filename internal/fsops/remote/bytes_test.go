@@ -131,12 +131,12 @@ func TestConnections_ReadOnAConnectionEach(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name  string
-		limit int
-		want  int
+		name        string
+		limit       int
+		connections int
 	}{
-		{name: "four connections", want: 4},
-		{name: "a host that allows two", limit: 2, want: 2},
+		{name: "four connections", connections: 4},
+		{name: "a host that allows two", limit: 2, connections: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -148,7 +148,7 @@ func TestConnections_ReadOnAConnectionEach(t *testing.T) {
 
 			conns, err := b.Connections(t.Context(), 4)
 			require.NoError(t, err)
-			require.Len(t, conns, tt.want)
+			require.Len(t, conns, 4, "the streams that the host refuses as connections open as channels")
 			for i, conn := range conns {
 				r, err := conn.OpenRead(t.Context(), file, int64(i))
 				require.NoError(t, err)
@@ -161,7 +161,7 @@ func TestConnections_ReadOnAConnectionEach(t *testing.T) {
 			for _, read := range server.ReadRanges() {
 				readers[read.Conn] = true
 			}
-			assert.Len(t, readers, tt.want, "each backend read on a connection of its own")
+			assert.Len(t, readers, tt.connections, "the backends read on every connection")
 		})
 	}
 }

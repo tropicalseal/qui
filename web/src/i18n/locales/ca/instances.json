@@ -2193,6 +2193,13 @@
     "noResolvedAddress": "qui encara no pot determinar cap adreça",
     "description": "L'adreça i el port amb què altres clients BitTorrent arriben a aquest qBittorrent, per a Transferències i Comparticions. Deixa-ho buit per fer servir l'adreça que qui obté de qBittorrent a cada ús. Defineix-la quan qBittorrent s'executa a Docker o darrere de NAT."
   },
+  "transferStreams": {
+    "streamsLabel": "Fluxos de transferència",
+    "streamsDescription": "Quantes parts d'una Transferència cap a aquesta instància o des d'ella copia qui alhora per SSH. Més fluxos omplen un enllaç ràpid amb un temps d'anada i tornada llarg, i fan servir més memòria mentre copien.",
+    "connectionsLabel": "Connexions SSH",
+    "connectionsDescription": "Quants inicis de sessió SSH obre qui com a màxim a aquesta instància per als fluxos. Cada connexió té la seva pròpia part de la xarxa i el seu propi nucli de CPU al servidor. Els fluxos que passen d'aquest nombre comparteixen les connexions. Redueix-lo quan l'amfitrió limita o marca els inicis de sessió.",
+    "outOfRange": "Introdueix un nombre enter de l'1 al {{max}}"
+  },
   "mark": {
     "picker": {
       "title": "Icona de {{name}}",

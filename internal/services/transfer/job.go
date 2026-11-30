@@ -589,9 +589,14 @@ func (j *job) startSource(ctx context.Context) {
 }
 
 func (j *job) remove(ctx context.Context, names ...string) {
-	for _, name := range names {
-		if err := j.root.Remove(ctx, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			j.logf("qui could not remove %s on %s: %v", j.targetPath(name), j.target.Name, err)
+	errs := make([]error, len(names))
+	_ = atOnce(len(names), func(i int) error {
+		errs[i] = j.root.Remove(ctx, names[i])
+		return nil
+	})
+	for i, err := range errs {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			j.logf("qui could not remove %s on %s: %v", j.targetPath(names[i]), j.target.Name, err)
 		}
 	}
 }
