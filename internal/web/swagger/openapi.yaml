@@ -1731,6 +1731,16 @@ paths:
                   type: string
                   example: 203.0.113.7:51413
                   description: The host and port at which other BitTorrent clients reach this qBittorrent, for Transfers and Shares. Leave the field out to keep the stored value. An empty string clears it, and qui then works out the address from qBittorrent.
+                transferStreams:
+                  type: integer
+                  minimum: 1
+                  maximum: 32
+                  description: How many SFTP streams a Transfer to or from this remote instance copies on at once. Leave the field out to keep the stored value.
+                sshConnections:
+                  type: integer
+                  minimum: 1
+                  maximum: 8
+                  description: How many SSH connections qui opens to this remote instance at most for the streams of a Transfer. The streams beyond that run as extra channels on the connections. Leave the field out to keep the stored value.
       responses:
         '200':
           description: Instance updated
@@ -12796,6 +12806,12 @@ components:
           type: string
           example: 203.0.113.7:51413
           description: The address that qui uses for Transfers and Shares. It is `publicPeerAddress` when set, or else the external address and the listen port that a connected qBittorrent reports. Empty when qui has no address, and in the answer of a create or an update.
+        transferStreams:
+          type: integer
+          description: How many SFTP streams a Transfer to or from this remote instance copies on at once.
+        sshConnections:
+          type: integer
+          description: How many SSH connections qui opens to this remote instance at most for the streams of a Transfer.
 
 
     FilesystemCapabilities:

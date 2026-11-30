@@ -41,6 +41,8 @@ const sampleInstance = (id: number, name: string): InstanceResponse => ({
   connected: true,
   hasDecryptionError: false,
   sortOrder: 0,
+  transferStreams: 4,
+  sshConnections: 4,
   reannounceSettings: {
     enabled: false,
     initialWaitSeconds: 7,

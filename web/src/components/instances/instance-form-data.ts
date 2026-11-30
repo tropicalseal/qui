@@ -34,6 +34,8 @@ export function instanceFormDefaults(instance?: Instance): InstanceFormData {
     hasLocalFilesystemAccess: instance?.hasLocalFilesystemAccess ?? false,
     reannounceSettings: instance?.reannounceSettings ?? DEFAULT_REANNOUNCE_SETTINGS,
     publicPeerAddress: instance?.publicPeerAddress ?? "",
+    transferStreams: instance?.transferStreams,
+    sshConnections: instance?.sshConnections,
   }
 }
 

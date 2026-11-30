@@ -4,6 +4,7 @@
 package remote
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -11,11 +12,13 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/testutil/sshtest"
 )
 
@@ -216,4 +219,69 @@ func TestRoot_LinkMakesTheFoldersOfTheNewName(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dir, "links", "Show", "a.bin"))
 	require.NoError(t, err)
 	assert.Equal(t, "x", string(got))
+}
+
+func TestRoot_LooksUpEveryFolderOfANameAtOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		call func(context.Context, fsops.Root) error
+		want int
+	}{
+		{name: "lstat looks up the folders and the file", want: 4, call: func(ctx context.Context, root fsops.Root) error {
+			_, err := root.Lstat(ctx, "A/B/C/f.bin")
+			return err
+		}},
+		{name: "open looks up the folders and the file", want: 4, call: func(ctx context.Context, root fsops.Root) error {
+			w, err := root.OpenWrite(ctx, "A/B/C/f.bin", 0)
+			if err == nil {
+				err = w.Close()
+			}
+			return err
+		}},
+		{name: "rename looks up the folders of both names", want: 4, call: func(ctx context.Context, root fsops.Root) error {
+			return root.RenameNoReplace(ctx, "A/B/C/f.bin", "A/D/E/f.bin")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			b, server := newBackend(t)
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "A", "B", "C", "f.bin"), "x")
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "A", "D", "E"), 0o755))
+			server.SetLatency(100 * time.Millisecond)
+			root := openRoot(t, b, remotePath(dir))
+
+			require.NoError(t, tt.call(t.Context(), root))
+
+			require.GreaterOrEqual(t, server.MaxAtOnce(sshtest.OpLstat), tt.want)
+		})
+	}
+}
+
+func TestRoot_LstatWithoutIdentityRunsNoCommand(t *testing.T) {
+	t.Parallel()
+
+	b, server := newBackend(t)
+	b.inst.SSHTier = models.SSHTierExec
+	dir := t.TempDir()
+	root := openRoot(t, b, remotePath(dir))
+	create(t, root, "Sub/a.bin", "x")
+	plain, ok := root.(fsops.RootLstaterWithoutIdentity)
+	require.True(t, ok)
+
+	before := server.Channels()
+	info, err := plain.LstatWithoutIdentity(t.Context(), "Sub/a.bin")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), info.Size)
+	assert.True(t, info.FileID.IsZero())
+	assert.Equal(t, before, server.Channels())
+
+	info, err = root.Lstat(t.Context(), "Sub/a.bin")
+	require.NoError(t, err)
+	require.NoError(t, info.FileIDErr)
+	assert.False(t, info.FileID.IsZero())
+	assert.Greater(t, server.Channels(), before)
 }

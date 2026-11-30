@@ -43,6 +43,8 @@ function makeInstance(overrides: Partial<InstanceResponse> = {}): InstanceRespon
     hardlinkDirPreset: "flat",
     useReflinks: false,
     fallbackToRegularMode: true,
+    transferStreams: 4,
+    sshConnections: 4,
     sortOrder: 0,
     isActive: true,
     reannounceSettings: {

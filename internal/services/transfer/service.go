@@ -40,6 +40,7 @@ type Config struct {
 	CheckPolls         int
 	PollInterval       time.Duration
 	FlushBytes         int64
+	CheckpointEvery    time.Duration
 	ReadBytes          int64
 	Reconnects         int
 	ReconnectWait      time.Duration
@@ -52,7 +53,7 @@ type Config struct {
 }
 
 func DefaultConfig() Config {
-	return Config{PerSource: 3, Polls: 30, CheckPolls: 3600, PollInterval: time.Second, FlushBytes: 64 << 20, ReadBytes: 16 << 20,
+	return Config{PerSource: 3, Polls: 30, CheckPolls: 3600, PollInterval: time.Second, CheckpointEvery: time.Minute, ReadBytes: 4 << 20,
 		Reconnects: 6, ReconnectWait: 10 * time.Second, WakeInterval: time.Minute,
 		ExportPolls: 10, ExportPollInterval: 3 * time.Second, PeerPolls: 120, SnapshotAge: 2500 * time.Millisecond}
 }

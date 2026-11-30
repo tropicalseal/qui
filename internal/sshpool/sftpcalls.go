@@ -4,7 +4,9 @@
 package sshpool
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"sync/atomic"
 	"time"
@@ -17,17 +19,50 @@ type sftpCalls struct {
 	running    atomic.Int64
 	lastAnswer atomic.Int64
 	answered   func()
+	host       *sftpCalls
+}
+
+func (c *sftpCalls) began(n int) {
+	for ; c != nil; c = c.host {
+		if c.running.Load() == 0 {
+			c.lastAnswer.Store(time.Now().UnixNano())
+		}
+		c.running.Add(int64(n))
+	}
+}
+
+func (c *sftpCalls) ended(n int) {
+	for ; c != nil; c = c.host {
+		c.lastAnswer.Store(time.Now().UnixNano())
+		c.answered()
+		c.running.Add(-int64(n))
+	}
 }
 
 func (c *sftpCalls) stalled() bool {
 	return c.running.Load() > 0 && time.Since(time.Unix(0, c.lastAnswer.Load())) > stallTimeout
 }
 
-func newSFTPClient(client *ssh.Client, calls *sftpCalls) (*sftp.Client, error) {
+func newSFTPClient(ctx context.Context, client *ssh.Client, calls *sftpCalls) (*sftp.Client, error) {
 	session, err := client.NewSession()
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = session.Close() })
+	sftpClient, err := startSFTP(session, calls)
+	if err != nil {
+		stop()
+		_ = session.Close()
+		return nil, err
+	}
+	if !stop() {
+		go func() { _ = sftpClient.Close() }()
+		return nil, ctx.Err()
+	}
+	return sftpClient, nil
+}
+
+func startSFTP(session *ssh.Session, calls *sftpCalls) (*sftp.Client, error) {
 	stdin, err := session.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -44,7 +79,16 @@ func newSFTPClient(client *ssh.Client, calls *sftpCalls) (*sftp.Client, error) {
 		return nil, err
 	}
 	go func() { _, _ = io.Copy(io.Discard, stderr) }()
-	return sftp.NewClientPipe(&answerReader{Reader: stdout, calls: calls}, &requestWriter{WriteCloser: stdin, calls: calls}, sftp.UseConcurrentWrites(true))
+	return sftp.NewClientPipe(&answerReader{Reader: stdout, calls: calls}, &requestWriter{WriteCloser: sessionInput{stdin, session}, calls: calls}, sftp.UseConcurrentWrites(true))
+}
+
+type sessionInput struct {
+	io.WriteCloser
+	session *ssh.Session
+}
+
+func (s sessionInput) Close() error {
+	return errors.Join(s.WriteCloser.Close(), s.session.Close())
 }
 
 type requestWriter struct {
@@ -55,10 +99,7 @@ type requestWriter struct {
 
 func (w *requestWriter) Write(p []byte) (int, error) {
 	if began, _ := w.frames.scan(p); began > 0 {
-		if w.calls.running.Load() == 0 {
-			w.calls.lastAnswer.Store(time.Now().UnixNano())
-		}
-		w.calls.running.Add(int64(began))
+		w.calls.began(began)
 	}
 	return w.WriteCloser.Write(p)
 }
@@ -72,9 +113,7 @@ type answerReader struct {
 func (r *answerReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if _, ended := r.frames.scan(p[:n]); ended > 0 {
-		r.calls.lastAnswer.Store(time.Now().UnixNano())
-		r.calls.answered()
-		r.calls.running.Add(-int64(ended))
+		r.calls.ended(ended)
 	}
 	return n, err
 }

@@ -75,6 +75,7 @@ type disk struct {
 	otherFilesystem bool
 	damage          map[string]int64
 	onWrite         func(name string)
+	onWriteAt       func(name string, at int64)
 	onStatfs        func()
 	failRemove      func(name string) bool
 	failOpenRoots   int
@@ -250,6 +251,9 @@ func (w *diskWriter) Write(p []byte) (int, error) {
 	if w.d.onWrite != nil {
 		w.d.onWrite(w.name)
 	}
+	if w.d.onWriteAt != nil {
+		w.d.onWriteAt(w.name, w.at)
+	}
 	data := p
 	for final, offset := range w.d.damage {
 		if strings.HasPrefix(w.name, final+".qui-transfer-") && offset >= w.at && offset < w.at+int64(len(p)) {
@@ -273,6 +277,9 @@ type diskStream struct {
 func (w *diskStream) WriteFrom(r io.Reader) (int64, error) {
 	if w.d.onWrite != nil {
 		w.d.onWrite(w.name)
+	}
+	if w.d.onWriteAt != nil {
+		w.d.onWriteAt(w.name, w.at)
 	}
 	var flips []int64
 	for final, offset := range w.d.damage {
@@ -1179,7 +1186,12 @@ func TestTransferRetriesALookupThatGetsNoAnswer(t *testing.T) {
 			require.Equal(t, source, tree(t, r.srcDir), "the source keeps its files")
 			switch {
 			case tc.resumed:
-				require.Equal(t, copied, tree(t, r.dstDir), "qui keeps what it copied")
+				kept := tree(t, r.dstDir)
+				require.Len(t, kept, len(copied), "qui keeps what it copied")
+				for name, data := range copied {
+					placed := strings.TrimSuffix(name, ".qui-transfer-1")
+					require.True(t, kept[name] == data || kept[placed] == data, "qui keeps the copy of %s, in place or at its temporary name", name)
+				}
 			case tc.rename != nil:
 				require.Equal(t, want, tree(t, r.dstDir), "qui keeps the copy in place")
 			case tc.onSource:
@@ -1238,6 +1250,8 @@ func TestTransferFailsWhenTheSourceChanges(t *testing.T) {
 		{name: "a recheck", change: func(r *rig, s show) {
 			r.src.CheckSyncs = 1000
 			require.NoError(t, r.sync.BulkAction(r.t.Context(), r.source.ID, []string{s.hash}, "recheck"))
+			_, err := r.sync.GetTorrentRefsFresh(r.t.Context(), r.source.ID, qbittorrent.TorrentRefFilter{})
+			require.NoError(t, err, "the sync after the recheck still shows the row from before it")
 		}, reason: "the check of qBittorrent did not end", class: transfer.FailureTemporary},
 		{name: "a file that grows", change: func(r *rig, s show) {
 			f, err := os.OpenFile(filepath.Join(r.srcDir, showName, "Show.S01E02.mkv"), os.O_APPEND|os.O_WRONLY, 0o600)
@@ -1280,6 +1294,8 @@ func TestTransferWaitsForARecheckOnTheSource(t *testing.T) {
 	r.disk.onWrite = func(string) {
 		once.Do(func() {
 			require.NoError(t, r.sync.BulkAction(r.t.Context(), r.source.ID, []string{s.hash}, "recheck"))
+			_, err := r.sync.GetTorrentRefsFresh(r.t.Context(), r.source.ID, qbittorrent.TorrentRefFilter{})
+			require.NoError(t, err, "the sync after the recheck still shows the row from before it")
 		})
 	}
 

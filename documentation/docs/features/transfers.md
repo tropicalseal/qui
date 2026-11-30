@@ -118,7 +118,7 @@ When the files of both instances are on qui's own disk and the target path holds
 
 ### Copy through qui
 
-qui reads the files from the source and writes them on the target. A big file goes in four parts at the same time, and small files go many at a time. If the SSH server refuses an extra connection, qui continues with fewer connections, down to one. Other features that use SSH continue to work.
+qui reads the files from the source and writes them on the target. A big file goes in four parts at the same time, and small files go many at a time. If the SSH server refuses an extra connection, qui continues with fewer connections, down to one. qui opens at most three new connections at a time, and the copy does not wait more than a few seconds for them: the parts start on the connections that are open, and a late connection serves the next copy. When the server refuses a connection or never answers, qui opens no more until its connection to the server closes. Other features that use SSH continue to work.
 
 qui writes each new file under a temporary name, and renames it when the file is complete. qui does not replace a file that is already on the target.
 
@@ -170,7 +170,7 @@ If qui cannot see the files on the target, the summary warns that a file with ot
 
 ## Resume after a stop
 
-A Transfer continues after a restart of qui or after a lost connection. The Transfer keeps its proven pieces, and qui copies only the pieces that are not proven. The progress on the Transfers page continues from the proven pieces, so it can show a lower value than before the stop. qui copies again each piece that the target did not confirm before the stop.
+A Transfer continues after a restart of qui or after a lost connection. The Transfer keeps its proven pieces, and qui copies only the pieces that are not proven. The progress on the Transfers page continues from the proven pieces, so it can show a lower value than before the stop. qui copies again each piece that the target did not confirm before the stop. qui asks the target for this confirmation once a minute and at the end of the copy, so a stop costs at most about the last minute of copying.
 
 If the target cannot confirm writes, qui first checks the partial files on the target, and then copies the pieces that failed. qui never starts a file again from its beginning.
 
@@ -236,7 +236,7 @@ If the target has a Cross-seed instance, the cross-seeds of a group go to that C
 
 - The torrent on the source continues to seed during the copy.
 - qui and its automations refuse to delete, move, rename, recategorize, change the Auto TMM of, or change the file priority of a torrent that a Transfer holds. **Edit category** with a new save path is refused while a held torrent with Auto TMM on is in that category or a subcategory, and **Delete category** is refused while a held torrent is in that category or a subcategory. An automation skips that torrent and acts on the rest. While a torrent that a Transfer holds uses Auto TMM, qui also refuses a new default save path or download path in the instance settings or through the Client proxy, because qBittorrent would move the torrent or turn off its Auto TMM. The [Client proxy](./reverse-proxy.md#torrents-that-a-transfer-or-a-share-holds) refuses the same torrent writes from other apps.
-- If the source torrent changes during the copy, for example a move or a rename, the Transfer fails. If qBittorrent checks a torrent of the Transfer again, for example with **Recheck torrents on completion**, the Transfer waits for the check to end. It fails when the check of the source finds missing pieces. A check that runs for more than an hour is a temporary failure.
+- If the source torrent changes during the copy, for example a move or a rename, the Transfer fails. qui looks at the source torrent when the copy ends, or earlier when it cannot read a file of the torrent. If qBittorrent checks a torrent of the Transfer again, for example with **Recheck torrents on completion**, the Transfer waits for the check to end. It fails when the check of the source finds missing pieces. A check that runs for more than an hour is a temporary failure.
 - In one automation run, a Delete action wins over a Transfer. A Move action in the same run makes the Transfer wait.
 - If an instance is off, its Transfers wait. If you delete an instance, its Transfers fail.
 - If you change the URL, the SSH user, the host key, or the file access of an instance, qui stops its Transfers. You decide what happens next.

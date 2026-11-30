@@ -10,6 +10,7 @@ import { flushSync } from "react-dom"
 import { useTranslation } from "react-i18next"
 
 import { PublicPeerAddressField } from "@/components/instances/PublicPeerAddressField"
+import { StreamCountField } from "@/components/instances/StreamCountField"
 import { Field } from "@/components/kit/Field"
 import { SwitchRow } from "@/components/kit/SwitchRow"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -17,7 +18,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useIncognitoMode } from "@/lib/incognito"
 import { instanceUrlSchema } from "@/lib/instance-validation"
-import type { Instance, InstanceFormData } from "@/types"
+import { MAX_SSH_CONNECTIONS, MAX_TRANSFER_STREAMS, type Instance, type InstanceFormData } from "@/types"
 
 import {
   hasAdvancedConnection,
@@ -73,6 +74,8 @@ export function InstanceConnectionForm({ instance, onSave, children }: InstanceC
   }
   const shownError = (meta: { isTouched: boolean; errors: unknown[] }) =>
     meta.isTouched && meta.errors[0] ? String(meta.errors[0]) : undefined
+  const countError = (value: number | undefined, max: number) =>
+    value !== undefined && Number.isInteger(value) && value >= 1 && value <= max ? undefined : t("transferStreams.outOfRange", { max })
 
   const fields = (
     <>
@@ -317,6 +320,43 @@ export function InstanceConnectionForm({ instance, onSave, children }: InstanceC
             )}
           </CollapsibleContent>
         </Collapsible>
+
+        {instance?.filesystemMode === "remote" && (
+          <>
+            <form.Field
+              name="transferStreams"
+              validators={{ onChange: ({ value }) => countError(value, MAX_TRANSFER_STREAMS) }}
+            >
+              {(field) => (
+                <StreamCountField
+                  label={t("transferStreams.streamsLabel")}
+                  help={t("transferStreams.streamsDescription")}
+                  max={MAX_TRANSFER_STREAMS}
+                  value={field.state.value}
+                  error={shownError(field.state.meta)}
+                  onBlur={field.handleBlur}
+                  onChange={field.handleChange}
+                />
+              )}
+            </form.Field>
+            <form.Field
+              name="sshConnections"
+              validators={{ onChange: ({ value }) => countError(value, MAX_SSH_CONNECTIONS) }}
+            >
+              {(field) => (
+                <StreamCountField
+                  label={t("transferStreams.connectionsLabel")}
+                  help={t("transferStreams.connectionsDescription")}
+                  max={MAX_SSH_CONNECTIONS}
+                  value={field.state.value}
+                  error={shownError(field.state.meta)}
+                  onBlur={field.handleBlur}
+                  onChange={field.handleChange}
+                />
+              )}
+            </form.Field>
+          </>
+        )}
       </div>
     </>
   )

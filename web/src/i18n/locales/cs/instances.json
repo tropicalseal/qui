@@ -2437,6 +2437,13 @@
     "noResolvedAddress": "qui zatím nedokáže zjistit adresu",
     "description": "Adresa a port, na kterých ostatní BitTorrent klienti dosáhnou na tento qBittorrent, pro Přenosy a Sdílení. Nechte prázdné, aby qui při každém použití vzal adresu zjištěnou z qBittorrentu. Nastavte ji, když qBittorrent běží v Dockeru nebo za NAT."
   },
+  "transferStreams": {
+    "streamsLabel": "Proudy přenosu",
+    "streamsDescription": "Kolik částí Přenosu do této instance nebo z ní qui kopíruje přes SSH najednou. Více proudů zaplní rychlou linku s dlouhou dobou odezvy a během kopírování spotřebuje více paměti.",
+    "connectionsLabel": "Připojení SSH",
+    "connectionsDescription": "Kolik přihlášení SSH k této instanci qui pro proudy nejvýše otevře. Každé připojení má svůj podíl sítě a své jádro CPU na serveru. Proudy nad tento počet sdílejí připojení. Snižte ho, když hostitel přihlášení omezuje nebo označuje.",
+    "outOfRange": "Zadejte celé číslo od 1 do {{max}}"
+  },
   "mark": {
     "picker": {
       "title": "Ikona pro {{name}}",

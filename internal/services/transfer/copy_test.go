@@ -129,9 +129,106 @@ func TestTransferPushKeepsWritesInFlight(t *testing.T) {
 	require.GreaterOrEqual(t, r.dstSSH.MaxInFlight(), inFlight, "the writes of a push overlap")
 }
 
+func TestTransferSplitsTheCopyOverTheStreamsOfEachSide(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		source, target side
+		streams        int
+		connections    int
+	}{
+		{name: "a pull takes the streams of the source", source: overSFTP, target: onDisk, streams: 8, connections: 2},
+		{name: "a push takes the streams of the target", source: onDisk, target: overSFTP, streams: 6, connections: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRigOn(t, tc.source, tc.target, fastCopy)
+			remote, server := r.source, r.ssh
+			if tc.target == overSFTP {
+				remote, server = r.target, r.dstSSH
+			}
+			_, err := r.db.ExecContext(t.Context(), `UPDATE instances SET transfer_streams = ?, ssh_connections = ? WHERE id = ?`,
+				tc.streams, tc.connections, remote.ID)
+			require.NoError(t, err)
+			const size = 8<<20 + 3
+			s := newSeason(t, size)
+			r.seed(s)
+			server.SetLatency(time.Millisecond)
+			server.SetFsync(true)
+
+			record := r.run(r.request(s))
+
+			require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+			require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+			require.Equal(t, allPieces(size/packPiece+1), record.Members[0].ProvenPieces)
+			require.Equal(t, tc.connections, server.Accepts(), "qui opens as many connections as the setting allows")
+			require.GreaterOrEqual(t, server.MaxInFlight(), 4*tc.streams, "each stream keeps calls in flight")
+			if tc.source == overSFTP {
+				ranges := r.ssh.ReadRanges()
+				require.Len(t, ranges, tc.streams, "one range for each stream")
+				require.Equal(t, tc.connections, readers(ranges))
+			}
+		})
+	}
+}
+
+func TestTransferPushOpensTheSavePathOnEachConnectionAtOnce(t *testing.T) {
+	r := newRigOn(t, onDisk, overSFTP, fastCopy)
+	const streams = 8
+	_, err := r.db.ExecContext(t.Context(), `UPDATE instances SET transfer_streams = ?, ssh_connections = ? WHERE id = ?`, streams, streams, r.target.ID)
+	require.NoError(t, err)
+	const size = 8<<20 + 3
+	s := newSeason(t, size)
+	r.seed(s)
+	r.dstSSH.SetFsync(true)
+	r.dstSSH.SetLatency(100 * time.Millisecond)
+
+	record := r.run(r.request(s))
+
+	require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+	require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+	require.GreaterOrEqual(t, r.dstSSH.MaxAtOnce(sshtest.OpStat), streams, "each stream checks the save path at the same time, not one round trip after another")
+}
+
+func TestTransferHandlesTheFilesOfAPackAtOnce(t *testing.T) {
+	const files = 8
+	sizes := make([]int, files)
+	for i := range sizes {
+		sizes[i] = 64<<10 + i
+	}
+	for _, tc := range []struct {
+		name           string
+		source, target side
+		server         func(*rig) *sshtest.Server
+		ops            []sshtest.Op
+	}{
+		{name: "a push looks for, creates and places each file", source: onDisk, target: overSFTP,
+			server: func(r *rig) *sshtest.Server { return r.dstSSH }, ops: []sshtest.Op{sshtest.OpLstat, sshtest.OpOpen, sshtest.OpFsync, sshtest.OpRemove}},
+		{name: "a pull checks and removes each file on the source", source: overSFTP, target: onDisk,
+			server: func(r *rig) *sshtest.Server { return r.ssh }, ops: []sshtest.Op{sshtest.OpLstat, sshtest.OpRemove}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRigOn(t, tc.source, tc.target, fastCopy)
+			_, err := r.db.ExecContext(t.Context(), `UPDATE instances SET transfer_streams = 1`)
+			require.NoError(t, err)
+			s := newSeason(t, sizes...)
+			r.seed(s)
+			server := tc.server(r)
+			server.SetFsync(true)
+			server.SetLatency(100 * time.Millisecond)
+
+			record := r.run(r.request(s))
+
+			require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+			require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+			for _, op := range tc.ops {
+				require.GreaterOrEqual(t, server.MaxAtOnce(op), files, "qui sends the calls of op %d for all %d files at once", op, files)
+			}
+		})
+	}
+}
+
 func TestTransferResumesACopyInSeveralRanges(t *testing.T) {
 	r := newRig(t, func(c *transfer.Config) {
-		c.ReadBytes = 1 << 20
+		c.ReadBytes = 256 << 10
 		c.FlushBytes = 256 << 10
 	})
 	const size = 4<<20 + 3
@@ -232,6 +329,70 @@ func provenRanges(bits []byte, n int) int {
 	return len(quarters)
 }
 
+func TestTransferGivesTheRestOfAHeldStreamToAnIdleOne(t *testing.T) {
+	const window = 256 << 10
+	r := newRig(t, func(c *transfer.Config) {
+		c.ReadBytes = window
+		c.FlushBytes = window
+	})
+	_, err := r.db.ExecContext(t.Context(), `UPDATE instances SET transfer_streams = 2, ssh_connections = 2 WHERE id = ?`, r.source.ID)
+	require.NoError(t, err)
+	const size = 4 << 20
+	s := newSeason(t, size)
+	r.seed(s)
+	held, taken := make(chan struct{}), make(chan struct{})
+	release, noteTaken := sync.OnceFunc(func() { close(held) }), sync.OnceFunc(func() { close(taken) })
+	t.Cleanup(release)
+	r.disk.onWriteAt = func(_ string, at int64) {
+		switch {
+		case at == window:
+			<-held
+		case at >= 2*window && at < size/2:
+			noteTaken()
+		}
+	}
+
+	started, err := r.svc.Start(t.Context(), r.request(s))
+	require.NoError(t, err)
+	select {
+	case <-taken:
+	case <-time.After(30 * time.Second):
+		t.Fatal("no idle stream took the rest of the held stream")
+	}
+	release()
+	r.svc.Wait()
+
+	record := r.get(started)
+	require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+	require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+	require.Equal(t, allPieces(size/packPiece), record.Members[0].ProvenPieces)
+	writes, _ := r.disk.log()
+	slices.SortFunc(writes, func(a, b diskWrite) int { return int(a.at - b.at) })
+	next := int64(0)
+	for _, w := range writes {
+		require.Equal(t, next, w.at, "every byte is written once, in one write")
+		next += w.n
+	}
+	require.Equal(t, int64(size), next)
+}
+
+func TestTransferAsksTheSourceAboutItsTorrentAfterTheCopyNotAtEachFlush(t *testing.T) {
+	r := newRig(t, func(c *transfer.Config) {
+		c.ReadBytes = packPiece
+		c.FlushBytes = packPiece
+	})
+	const pieces = 64
+	s := newSeason(t, pieces*packPiece)
+	r.seed(s)
+
+	record := r.run(r.request(s))
+
+	require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+	require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+	require.Equal(t, allPieces(pieces), record.Members[0].ProvenPieces)
+	require.Less(t, r.src.Calls("torrents/files"), 8, "qui flushes %d times but reads the files of the source torrent only around the copy", pieces)
+}
+
 func TestTransferGoesOnWithFewerConnections(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -252,9 +413,93 @@ func TestTransferGoesOnWithFewerConnections(t *testing.T) {
 			require.Equal(t, contents(s, showName), tree(t, r.dstDir))
 			require.Equal(t, allPieces(size/packPiece+1), record.Members[0].ProvenPieces)
 			ranges := r.ssh.ReadRanges()
-			require.Len(t, ranges, tc.limit, "one range for each connection")
+			require.Len(t, ranges, 4, "the streams that the host refuses as connections run as channels")
 			require.Equal(t, tc.limit, readers(ranges))
 			require.Empty(t, tree(t, r.srcDir), "qui still reaches the source")
+		})
+	}
+}
+
+func TestTransferPushKeepsWritesInFlightFromWindowToWindow(t *testing.T) {
+	r := newRigOn(t, onDisk, overSFTP, func(c *transfer.Config) {
+		c.ReadBytes = packPiece
+		c.FlushBytes = 4 << 20
+	})
+	const size = 1 << 20
+	s := newSeason(t, size)
+	r.seed(s)
+	r.dstSSH.SetFsync(true)
+	r.dstSSH.SetLatency(20 * time.Millisecond)
+
+	record := r.run(r.request(s))
+
+	require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+	require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+	require.Equal(t, allPieces(size/packPiece), record.Members[0].ProvenPieces)
+	require.GreaterOrEqual(t, r.dstSSH.MaxInFlight(), 10, "the writes of a window are still in flight when the next window goes out")
+}
+
+func TestTransferPushFsyncsEachFileOncePerCheckpoint(t *testing.T) {
+	r := newRigOn(t, onDisk, overSFTP, func(c *transfer.Config) {
+		c.ReadBytes = packPiece
+		c.FlushBytes = 0
+	})
+	const size = 2 << 20
+	s := newSeason(t, size, size+3)
+	r.seed(s)
+	r.dstSSH.SetFsync(true)
+
+	record := r.run(r.request(s))
+
+	require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+	require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+	require.Equal(t, transfer.FlushConfirmed, record.FlushState)
+	require.Equal(t, allPieces((2*size+3)/packPiece+1), record.Members[0].ProvenPieces)
+	require.Equal(t, 2, r.dstSSH.Fsyncs(), "four streams write the two files, and the checkpoint at the end fsyncs each file once")
+}
+
+func TestTransferProvesPiecesAtEachCheckpointInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		every  time.Duration
+		proven bool
+	}{
+		{name: "an interval that passes at each window", every: time.Nanosecond, proven: true},
+		{name: "an interval longer than the copy", every: time.Hour, proven: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, func(c *transfer.Config) {
+				c.FlushBytes = 0
+				c.CheckpointEvery = tc.every
+			})
+			s := newBigShow(t)
+			r.seed(s)
+			ids := make(chan int64, 1)
+			var (
+				mu    sync.Mutex
+				once  sync.Once
+				id    int64
+				count int
+				at    []byte
+			)
+			r.disk.onWrite = func(string) {
+				mu.Lock()
+				defer mu.Unlock()
+				once.Do(func() { id = <-ids })
+				if count++; count == 20 {
+					at = slices.Clone(r.get(id).Members[0].ProvenPieces)
+				}
+			}
+
+			started, err := r.svc.Start(t.Context(), r.request(s))
+			require.NoError(t, err)
+			ids <- started
+			r.svc.Wait()
+
+			record := r.get(started)
+			require.Equal(t, transfer.StateDone, record.State, record.FailureReason)
+			require.Equal(t, contents(s, showName), tree(t, r.dstDir))
+			require.Equal(t, tc.proven, slices.ContainsFunc(at, func(b byte) bool { return b != 0 }), "pieces proven before the 20th write")
 		})
 	}
 }

@@ -163,7 +163,7 @@ func (j *job) relink(ctx context.Context) {
 
 func (j *job) tempOf(ctx context.Context, f *groupFile) string {
 	name := j.tempName(f.rel)
-	if _, err := j.root.Lstat(ctx, name); errors.Is(err, fs.ErrNotExist) {
+	if _, err := j.lstatName(ctx, name); errors.Is(err, fs.ErrNotExist) {
 		return name + incompleteExt
 	}
 	return name

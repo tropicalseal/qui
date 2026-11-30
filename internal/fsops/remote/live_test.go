@@ -61,7 +61,8 @@ func TestLive_WriteOperations(t *testing.T) {
 		port, err = strconv.Atoi(p)
 		require.NoError(t, err)
 	}
-	inst := &models.Instance{ID: 1, SSHHost: host, SSHPort: port, SSHUsername: user, SSHKeyEncrypted: "live", SSHHostKeyEncrypted: "live"}
+	inst := &models.Instance{ID: 1, SSHHost: host, SSHPort: port, SSHUsername: user, SSHKeyEncrypted: "live", SSHHostKeyEncrypted: "live",
+		TransferStreams: 4, SSHConnections: 4}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()

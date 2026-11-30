@@ -2356,6 +2356,13 @@
     "noResolvedAddress": "qui cannot work out an address yet",
     "description": "The address and port at which other BitTorrent clients reach this qBittorrent, for Transfers and Shares. Leave it empty to use the address that qui works out from qBittorrent at each use. Set it when qBittorrent runs in Docker or behind NAT."
   },
+  "transferStreams": {
+    "streamsLabel": "Transfer streams",
+    "streamsDescription": "How many parts of a Transfer to or from this instance qui copies at once over SSH. More streams fill a fast link with a long round trip, and use more memory while they copy.",
+    "connectionsLabel": "SSH connections",
+    "connectionsDescription": "How many SSH logins qui opens to this instance at most for the streams. Each connection gets its own share of the network and its own CPU core on the server. The streams beyond this number share the connections. Lower it when the host limits or flags logins.",
+    "outOfRange": "Enter a whole number from 1 to {{max}}"
+  },
   "mark": {
     "picker": {
       "title": "Icon for {{name}}",

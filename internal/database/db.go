@@ -77,6 +77,10 @@ var sharedMigrationFilenameRenames = []migrationFilenameRename{
 		from: "055_add_license_provider_dodo.sql",
 		to:   "057_add_license_provider_dodo.sql",
 	},
+	{
+		from: "137_add_instance_transfer_streams.sql",
+		to:   "148_add_instance_transfer_streams.sql",
+	},
 }
 
 var sqliteMigrationFilenameRenames = []migrationFilenameRename{

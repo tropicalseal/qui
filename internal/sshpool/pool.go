@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
-	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -30,15 +29,15 @@ const (
 	keepaliveTimeout  = 15 * time.Second
 
 	idleTimeout = 10 * time.Minute
+	retireIdle  = time.Minute
 
 	stallTimeout = 6 * idleTimeout
-
-	maxConnections = 4
 )
 
 type Pool struct {
 	dialer  *Dialer
-	newSFTP func(*ssh.Client, *sftpCalls) (*sftp.Client, error)
+	newSFTP func(context.Context, *ssh.Client, *sftpCalls) (*sftp.Client, error)
+	grace   time.Duration
 
 	mu     sync.Mutex
 	conns  map[int]*entry
@@ -50,35 +49,31 @@ var ErrPoolClosed = errors.New("ssh pool is closed")
 var ErrNotRemote = errors.New("instance is not in remote filesystem mode")
 
 type entry struct {
-	sem      chan struct{}
-	client   *ssh.Client
-	sftp     *sftp.Client
-	calls    *sftpCalls
-	tier     models.SSHTier
-	slots    chan struct{}
-	parked   atomic.Int32
-	err      error
-	retryAt  time.Time
-	backoff  time.Duration
-	lastUsed atomic.Int64
-	extras   []*extra
+	sem         chan struct{}
+	growing     chan struct{}
+	client      *ssh.Client
+	sftp        *sftp.Client
+	calls       *sftpCalls
+	tier        models.SSHTier
+	slots       chan struct{}
+	parked      atomic.Int32
+	err         error
+	retryAt     time.Time
+	backoff     time.Duration
+	lastUsed    atomic.Int64
+	extras      []*extra
+	gen         int
+	primaryRoom int
+	connRoom    int
+	dialing     int
 }
-
-type extra struct {
-	client   *ssh.Client
-	sftp     *sftp.Client
-	calls    *sftpCalls
-	lastUsed atomic.Int64
-}
-
-func (x *extra) touch() { x.lastUsed.Store(time.Now().UnixNano()) }
 
 func NewPool(dialer *Dialer) *Pool {
-	return &Pool{dialer: dialer, newSFTP: newSFTPClient, conns: make(map[int]*entry)}
+	return &Pool{dialer: dialer, newSFTP: newSFTPClient, grace: dialGrace, conns: make(map[int]*entry)}
 }
 
 func (p *Pool) SFTP(ctx context.Context, inst *models.Instance) (*sftp.Client, error) {
-	live, _, err := p.take(ctx, inst, 0)
+	live, _, err := p.take(ctx, inst, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +81,7 @@ func (p *Pool) SFTP(ctx context.Context, inst *models.Instance) (*sftp.Client, e
 }
 
 func (p *Pool) SFTPConns(ctx context.Context, inst *models.Instance, n int) ([]*sftp.Client, error) {
-	live, _, err := p.take(ctx, inst, min(max(n, 1), maxConnections)-1)
+	live, _, err := p.take(ctx, inst, n)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +89,7 @@ func (p *Pool) SFTPConns(ctx context.Context, inst *models.Instance, n int) ([]*
 }
 
 func (p *Pool) Exec(ctx context.Context, inst *models.Instance) (*Conn, error) {
-	live, entry, err := p.take(ctx, inst, 0)
+	live, entry, err := p.take(ctx, inst, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -111,38 +106,56 @@ type live struct {
 	extras []*sftp.Client
 }
 
-func (p *Pool) take(ctx context.Context, inst *models.Instance, extras int) (live, *entry, error) {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return live{}, nil, ErrPoolClosed
+func (p *Pool) take(ctx context.Context, inst *models.Instance, streams int) (live, *entry, error) {
+	entry, err := p.entryOf(inst.ID)
+	if err != nil {
+		return live{}, nil, err
 	}
-	entry := p.conns[inst.ID]
+	extras := 0
+	if streams > 1 {
+		if _, err := p.locked(ctx, inst, entry, 0); err != nil {
+			return live{}, nil, err
+		}
+		if extras, err = p.grow(ctx, inst, entry, streams); err != nil {
+			return live{}, nil, err
+		}
+	}
+	l, err := p.locked(ctx, inst, entry, extras)
+	return l, entry, err
+}
+
+func (p *Pool) entryOf(instanceID int) (*entry, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrPoolClosed
+	}
+	entry := p.conns[instanceID]
 	if entry == nil {
 		entry = newEntry()
-		p.conns[inst.ID] = entry
+		p.conns[instanceID] = entry
 	}
-	p.mu.Unlock()
+	return entry, nil
+}
 
+func (p *Pool) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
+func (p *Pool) locked(ctx context.Context, inst *models.Instance, entry *entry, extras int) (live, error) {
 	if err := entry.lock(ctx); err != nil {
-		return live{}, nil, err
+		return live{}, err
 	}
 	defer entry.unlock()
-
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
-		return live{}, nil, ErrPoolClosed
+	if p.isClosed() {
+		return live{}, ErrPoolClosed
 	}
-
 	if err := p.connect(ctx, inst, entry); err != nil {
-		return live{}, nil, err
+		return live{}, err
 	}
-	if err := p.grow(ctx, inst, entry, extras); err != nil {
-		return live{}, nil, err
-	}
-	return entry.live(extras), entry, nil
+	return entry.live(extras), nil
 }
 
 func (p *Pool) connect(ctx context.Context, inst *models.Instance, entry *entry) error {
@@ -208,7 +221,15 @@ func (p *Pool) open(ctx context.Context, row *models.Instance, calls *sftpCalls)
 	if err != nil {
 		return nil, nil, err
 	}
+	sftpClient, err := p.attach(ctx, row, client, calls)
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
+	return client, sftpClient, nil
+}
 
+func (p *Pool) attach(ctx context.Context, row *models.Instance, client *ssh.Client, calls *sftpCalls) (*sftp.Client, error) {
 	initCtx, cancel := context.WithTimeout(ctx, p.dialer.timeout)
 	defer cancel()
 	type initResult struct {
@@ -217,69 +238,24 @@ func (p *Pool) open(ctx context.Context, row *models.Instance, calls *sftpCalls)
 	}
 	done := make(chan initResult, 1)
 	go func() {
-		sftpClient, err := p.newSFTP(client, calls)
+		sftpClient, err := p.newSFTP(initCtx, client, calls)
 		done <- initResult{sftpClient, err}
 	}()
 	addr := net.JoinHostPort(row.SSHHost, strconv.Itoa(row.SSHPort))
 	select {
 	case r := <-done:
 		if r.err == nil {
-			return client, r.sftp, nil
+			return r.sftp, nil
 		}
-		err = fmt.Errorf("open sftp session on %s: %w", addr, r.err)
+		return nil, fmt.Errorf("open sftp session on %s: %w", addr, r.err)
 	case <-initCtx.Done():
-		err = fmt.Errorf("open sftp session on %s: no answer within %s", addr, p.dialer.timeout)
-	}
-	_ = client.Close()
-	return nil, nil, err
-}
-
-func (p *Pool) grow(ctx context.Context, inst *models.Instance, entry *entry, want int) error {
-	missing := want - len(entry.extras)
-	if missing <= 0 {
-		return nil
-	}
-	row, err := p.row(ctx, inst.ID)
-	if err != nil {
-		return err
-	}
-
-	opened := make([]*extra, missing)
-	errs := make([]error, missing)
-	var wg sync.WaitGroup
-	for i := range missing {
-		wg.Go(func() {
-			x := &extra{}
-			x.calls = &sftpCalls{answered: x.touch}
-			x.client, x.sftp, errs[i] = p.open(ctx, row, x.calls)
-			if errs[i] == nil {
-				opened[i] = x
-			}
-		})
-	}
-	wg.Wait()
-
-	opened = slices.DeleteFunc(opened, func(x *extra) bool { return x == nil })
-	if ctx.Err() != nil {
-		for _, x := range opened {
-			_ = x.client.Close()
-		}
-		return ctx.Err()
-	}
-	entry.extras = append(entry.extras, opened...)
-	for _, x := range opened {
-		done := make(chan struct{})
-		//nolint:gosec,contextcheck // G118: the watcher outlives the request that opened the connection by design
-		go entry.watchExtra(inst.ID, x, done)
-		go x.keepalive(inst.ID, done, keepaliveInterval)
 		go func() {
-			_ = x.sftp.Wait()
-			_ = x.client.Close()
+			if r := <-done; r.err == nil {
+				_ = r.sftp.Close()
+			}
 		}()
+		return nil, fmt.Errorf("open sftp session on %s: no answer within %s", addr, p.dialer.timeout)
 	}
-	log.Debug().Int("instanceID", inst.ID).Int("opened", len(opened)).Int("wanted", missing).
-		AnErr("refusal", errors.Join(errs...)).Msg("sshpool: opened extra connections")
-	return nil
 }
 
 func (p *Pool) Invalidate(instanceID int) {
@@ -335,13 +311,14 @@ func (p *Pool) Close() {
 }
 
 func newEntry() *entry {
-	return &entry{sem: make(chan struct{}, 1), slots: make(chan struct{}, execSessions)}
+	return &entry{sem: make(chan struct{}, 1), growing: make(chan struct{}, 1), slots: make(chan struct{}, execSessions), primaryRoom: primaryChannels, connRoom: models.MaxSSHConnections}
 }
 
 func (e *entry) live(extras int) live {
 	l := live{client: e.client, sftp: e.sftp, tier: e.tier}
-	for _, x := range e.extras[:min(extras, len(e.extras))] {
-		x.touch()
+	active := e.active()
+	for _, x := range active[:min(extras, len(active))] {
+		x.use()
 		l.extras = append(l.extras, x.sftp)
 	}
 	return l
@@ -357,6 +334,8 @@ func (e *entry) lock(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
+func (e *entry) hold() { e.sem <- struct{}{} }
 
 func (e *entry) unlock() { <-e.sem }
 
@@ -382,10 +361,10 @@ func isRefusal(err error) bool {
 func (e *entry) refused() bool { return e.err != nil && isRefusal(e.err) }
 
 func (e *entry) forget() {
-	for _, x := range e.extras {
-		_ = x.client.Close()
-	}
+	closeAll(e.extras)
 	e.extras = nil
+	e.gen++
+	e.dialing = 0
 	e.drop()
 }
 
@@ -400,6 +379,12 @@ func (e *entry) drop() {
 	e.err = nil
 	e.retryAt = time.Time{}
 	e.backoff = 0
+	e.primaryRoom = primaryChannels
+	e.connRoom = models.MaxSSHConnections
+	e.unpark()
+}
+
+func (e *entry) unpark() {
 	for range e.parked.Swap(0) {
 		<-e.slots
 	}
@@ -417,28 +402,14 @@ func (e *entry) watch(instanceID int, client *ssh.Client, done chan struct{}) {
 	}
 }
 
-func (e *entry) watchExtra(instanceID int, x *extra, done chan struct{}) {
-	err := x.client.Wait()
-	close(done)
-
-	_ = e.lock(context.Background())
-	defer e.unlock()
-	e.extras = slices.DeleteFunc(e.extras, func(y *extra) bool { return y == x })
-	log.Debug().Int("instanceID", instanceID).Err(err).Msg("sshpool: extra connection closed")
-}
-
 func (e *entry) keepalive(instanceID int, client *ssh.Client, calls *sftpCalls, done <-chan struct{}, interval time.Duration) {
 	keepalive(instanceID, client, calls, done, interval, func() bool {
-		return len(e.slots) == int(e.parked.Load()) && unused(calls, &e.lastUsed)
+		return len(e.slots) == int(e.parked.Load()) && unused(calls, &e.lastUsed, idleTimeout)
 	})
 }
 
-func (x *extra) keepalive(instanceID int, done <-chan struct{}, interval time.Duration) {
-	keepalive(instanceID, x.client, x.calls, done, interval, func() bool { return unused(x.calls, &x.lastUsed) })
-}
-
-func unused(calls *sftpCalls, lastUsed *atomic.Int64) bool {
-	return calls.running.Load() == 0 && time.Since(time.Unix(0, lastUsed.Load())) > idleTimeout
+func unused(calls *sftpCalls, lastUsed *atomic.Int64, after time.Duration) bool {
+	return calls.running.Load() == 0 && time.Since(time.Unix(0, lastUsed.Load())) > after
 }
 
 func keepalive(instanceID int, client *ssh.Client, calls *sftpCalls, done <-chan struct{}, interval time.Duration, idle func() bool) {

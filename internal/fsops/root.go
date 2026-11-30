@@ -15,6 +15,10 @@ type Root interface {
 	Close() error
 }
 
+type RootLstaterWithoutIdentity interface {
+	LstatWithoutIdentity(ctx context.Context, name string) (*LstatInfo, error)
+}
+
 type RootOpener interface {
 	OpenRoot(ctx context.Context, dir string) (Root, error)
 }

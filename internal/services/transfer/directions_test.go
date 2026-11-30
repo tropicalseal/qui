@@ -194,7 +194,7 @@ func TestTransferResumesOnATargetWithoutFsync(t *testing.T) {
 		{name: "the .!qB setting on", incompleteExt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newRigOn(t, onDisk, overSFTP, func(c *transfer.Config) { c.FlushBytes = 64 << 10 })
+			r := newRigOn(t, onDisk, overSFTP, func(c *transfer.Config) { c.FlushBytes = bigPiece })
 			r.dst.IncompleteFilesExt = tc.incompleteExt
 			s := newBigShow(t)
 			r.seed(s)
@@ -281,7 +281,7 @@ func failedPieces(t *testing.T, s show, dir string, id int64) []int64 {
 
 func TestTransferRelayGoesOnAfterDropsWithoutFsync(t *testing.T) {
 	r := newRigOn(t, overSFTP, overSFTP, func(c *transfer.Config) {
-		c.FlushBytes = 64 << 10
+		c.FlushBytes = bigPiece
 		c.Reconnects = 1
 	})
 	s := newBigShow(t)

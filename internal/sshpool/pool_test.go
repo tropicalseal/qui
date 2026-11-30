@@ -356,7 +356,7 @@ func TestPoolAnswerOfALongCallNeverLooksIdle(t *testing.T) {
 	calls := &sftpCalls{}
 	var idleSeen bool
 	calls.answered = func() {
-		idleSeen = idleSeen || unused(calls, &lastUsed)
+		idleSeen = idleSeen || unused(calls, &lastUsed, idleTimeout)
 		lastUsed.Store(time.Now().UnixNano())
 	}
 	calls.running.Store(1)
@@ -367,7 +367,7 @@ func TestPoolAnswerOfALongCallNeverLooksIdle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, calls.running.Load())
 	assert.False(t, idleSeen, "the connection looked idle while the answer came in")
-	assert.False(t, unused(calls, &lastUsed))
+	assert.False(t, unused(calls, &lastUsed, idleTimeout))
 }
 
 func TestPoolSFTPCallsStallOnlyWithoutAnAnswer(t *testing.T) {
@@ -780,7 +780,7 @@ func TestPoolSFTPConnsOpensSeveralConnections(t *testing.T) {
 	assert.Equal(t, 4, server.Accepts(), "a later caller reuses the open connections")
 }
 
-func TestPoolSFTPConnsTakesFewerWhenTheHostRefuses(t *testing.T) {
+func TestPoolSFTPConnsOpensChannelsWhenTheHostRefusesConnections(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -793,7 +793,7 @@ func TestPoolSFTPConnsTakesFewerWhenTheHostRefuses(t *testing.T) {
 
 	clients, err := pool.SFTPConns(t.Context(), inst, 4)
 	require.NoError(t, err)
-	require.Len(t, clients, 2, "the host allows two connections")
+	require.Len(t, clients, 4, "the streams that the host refuses as connections open as channels")
 	for _, client := range clients {
 		_, err := client.Stat(dir)
 		require.NoError(t, err)
@@ -802,6 +802,7 @@ func TestPoolSFTPConnsTakesFewerWhenTheHostRefuses(t *testing.T) {
 	pool.mu.Lock()
 	entry := pool.conns[inst.ID]
 	pool.mu.Unlock()
+	assert.Equal(t, []int{2, 2}, streamsPerConnection(t, pool, inst, clients), "the host allows two connections, and the channels spread over both")
 	require.NoError(t, entry.lock(t.Context()))
 	assert.NoError(t, entry.err, "a refused extra connection must not be memoised")
 	assert.Zero(t, entry.backoff)
@@ -817,8 +818,147 @@ func TestPoolSFTPConnsTakesFewerWhenTheHostRefuses(t *testing.T) {
 	dials := server.Dials()
 	again, err := pool.SFTPConns(t.Context(), inst, 4)
 	require.NoError(t, err)
-	assert.Len(t, again, 2)
-	assert.Equal(t, dials+2, server.Dials(), "the next caller asks the host again")
+	assert.Len(t, again, 4)
+	assert.Equal(t, dials, server.Dials(), "the next caller reuses the open streams")
+}
+
+func streamsPerConnection(t *testing.T, pool *Pool, inst *models.Instance, clients []*sftp.Client) []int {
+	t.Helper()
+
+	pool.mu.Lock()
+	entry := pool.conns[inst.ID]
+	pool.mu.Unlock()
+	require.NoError(t, entry.lock(t.Context()))
+	first := entry.client
+	entry.unlock()
+	order := []*ssh.Client{first}
+	load := map[*ssh.Client]int{first: 1}
+	for _, client := range clients[1:] {
+		conn := extraOf(t, pool, inst, client).client
+		if load[conn] == 0 {
+			order = append(order, conn)
+		}
+		load[conn]++
+	}
+	out := make([]int, len(order))
+	for i, conn := range order {
+		out[i] = load[conn]
+	}
+	return out
+}
+
+func TestPoolSFTPConnsSplitsStreamsOverTheSetConnections(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		streams     int
+		connections int
+		asked       int
+		want        []int
+	}{
+		{name: "more streams than connections", streams: 8, connections: 2, asked: 8, want: []int{4, 4}},
+		{name: "one connection keeps room for commands", streams: 16, connections: 1, asked: 16, want: []int{1 + primaryChannels}},
+		{name: "the caller asks for fewer", streams: 8, connections: 4, asked: 2, want: []int{1, 1}},
+		{name: "the setting caps the caller", streams: 3, connections: 4, asked: 8, want: []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			hostKey := sshtest.NewSigner()
+			server := sshtest.NewServer(t, hostKey, sshtest.ExecGNU)
+			inst := pinnedInstanceAt(t, server.Addr)
+			inst.TransferStreams, inst.SSHConnections = tc.streams, tc.connections
+			pool := poolFor(hostKey.PublicKey().Marshal(), inst)
+			t.Cleanup(pool.Close)
+
+			clients, err := pool.SFTPConns(t.Context(), inst, tc.asked)
+			require.NoError(t, err)
+			for _, client := range clients {
+				_, err := client.Stat(dir)
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, streamsPerConnection(t, pool, inst, clients))
+			assert.Equal(t, len(tc.want), server.Accepts())
+			conn, err := pool.Exec(t.Context(), inst)
+			require.NoError(t, err)
+			_, err = conn.Output(t.Context(), Command{Name: "true"})
+			require.NoError(t, err, "commands still run beside the streams")
+		})
+	}
+}
+
+func TestPoolSFTPConnsKeepsTheChannelsThatTheHostAllows(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	hostKey := sshtest.NewSigner()
+	server := sshtest.NewServer(t, hostKey, sshtest.ExecGNU)
+	server.SetMaxSessions(2)
+	inst := pinnedInstanceAt(t, server.Addr)
+	inst.TransferStreams, inst.SSHConnections = 8, 2
+	pool := poolFor(hostKey.PublicKey().Marshal(), inst)
+	t.Cleanup(pool.Close)
+
+	clients, err := pool.SFTPConns(t.Context(), inst, 8)
+	require.NoError(t, err)
+	for _, client := range clients {
+		_, err := client.Stat(dir)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []int{1, 2}, streamsPerConnection(t, pool, inst, clients),
+		"the extra connection keeps the two sessions that the host allows, and the first connection keeps its second session for commands")
+	conn, err := pool.Exec(t.Context(), inst)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, err := conn.Output(t.Context(), Command{Name: "true"})
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond, "a command runs once the channel on the first connection is closed")
+
+	pool.mu.Lock()
+	entry := pool.conns[inst.ID]
+	pool.mu.Unlock()
+	require.NoError(t, entry.lock(t.Context()))
+	assert.Zero(t, entry.parked.Load(), "no command slot stays parked")
+	entry.unlock()
+	again, err := pool.SFTPConns(t.Context(), inst, 8)
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 2}, streamsPerConnection(t, pool, inst, again), "the next caller puts no channel on the first connection")
+}
+
+func TestPoolClosesIdleChannelAndKeepsItsConnection(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	hostKey := sshtest.NewSigner()
+	server := sshtest.NewServer(t, hostKey, sshtest.ExecGNU)
+	inst := pinnedInstanceAt(t, server.Addr)
+	inst.SSHConnections = 1
+	pool := poolFor(hostKey.PublicKey().Marshal(), inst)
+	t.Cleanup(pool.Close)
+
+	clients, err := pool.SFTPConns(t.Context(), inst, 2)
+	require.NoError(t, err)
+	require.Len(t, clients, 2)
+	channel := extraOf(t, pool, inst, clients[1])
+	require.False(t, channel.own)
+	channel.lastUsed.Store(time.Now().Add(-idleTimeout - time.Second).UnixNano())
+	closed := make(chan error, 1)
+	go func() { closed <- clients[1].Wait() }()
+	done := make(chan struct{})
+	defer close(done)
+	go channel.keepalive(inst.ID, done, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return len(closed) > 0 }, 5*time.Second, 20*time.Millisecond,
+		"the idle channel must be closed on the next tick")
+
+	_, err = clients[0].Stat(dir)
+	require.NoError(t, err, "the connection under the channel stays open")
+	require.Eventually(t, func() bool {
+		again, err := pool.SFTPConns(t.Context(), inst, 2)
+		return err == nil && len(again) == 2 && again[1] != clients[1]
+	}, 5*time.Second, 20*time.Millisecond, "the next caller opens a new channel once the watcher has dropped the closed one")
+	assert.Equal(t, 1, server.Accepts())
 }
 
 func TestPoolSFTPInitWithNoEndStopsAtTheTimeout(t *testing.T) {
@@ -834,9 +974,9 @@ func TestPoolSFTPInitWithNoEndStopsAtTheTimeout(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	var inits atomic.Int32
 	stuck := make(chan *ssh.Client, 1)
-	pool.newSFTP = func(client *ssh.Client, calls *sftpCalls) (*sftp.Client, error) {
+	pool.newSFTP = func(ctx context.Context, client *ssh.Client, calls *sftpCalls) (*sftp.Client, error) {
 		if inits.Add(1) == 1 {
-			return newSFTPClient(client, calls)
+			return newSFTPClient(ctx, client, calls)
 		}
 		stuck <- client
 		<-release

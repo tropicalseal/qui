@@ -71,7 +71,7 @@ func TestATransferSendsOneUpdateRequestForEachFreshRead(t *testing.T) {
 		others  map[string]int
 		written int
 	}{
-		{"source", got.source, 9, map[string]int{"torrents/export": 2, "torrents/files": 8}, 2},
+		{"source", got.source, 5, map[string]int{"torrents/export": 2, "torrents/files": 4}, 2},
 		{"target", got.target, 4, map[string]int{"app/preferences": 1, "torrents/files": 1}, 3},
 	} {
 		syncs := side.got["sync/maindata"]

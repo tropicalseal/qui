@@ -66,6 +66,8 @@ function makeInstance(hasLocalFilesystemAccess: boolean, capabilities: Filesyste
     hardlinkDirPreset: "flat",
     useReflinks: false,
     fallbackToRegularMode: false,
+    transferStreams: 4,
+    sshConnections: 4,
     sortOrder: 0,
     isActive: true,
     reannounceSettings: {} as Instance["reannounceSettings"],

@@ -91,6 +91,8 @@ const mocks = vi.hoisted(() => ({
       sshUsername: "qui",
       sshHostKeyPinned: false,
       sshTier: "sftp",
+      transferStreams: 4,
+      sshConnections: 4,
       reannounceSettings: {
         enabled: false,
         initialWaitSeconds: 15,

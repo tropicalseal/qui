@@ -150,6 +150,58 @@ func TestUpdateInstanceClearsConnectionBackoff(t *testing.T) {
 	require.Empty(t, errs)
 }
 
+func TestUpdateInstanceStoresTheTransferStreams(t *testing.T) {
+	stub := qbtstub.New(t, t.TempDir())
+	db := testdb.NewMigratedSQLite(t, t.Name())
+	instanceStore, err := models.NewInstanceStore(db, make([]byte, 32))
+	require.NoError(t, err)
+	clientPool, err := internalqbittorrent.NewClientPool(instanceStore, models.NewInstanceErrorStore(db), time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientPool.Close() })
+	instance, err := instanceStore.Create(t.Context(), "seedbox", stub.URL, "", "", nil, nil, false, new(false))
+	require.NoError(t, err)
+
+	handler := NewInstancesHandler(instanceStore, nil, nil, clientPool, internalqbittorrent.NewSyncManager(clientPool, nil), nil, nil, nil)
+	t.Cleanup(handler.connectionTests.Wait)
+	router := chi.NewRouter()
+	router.Put("/api/instances/{instanceID}", handler.UpdateInstance)
+	type streams struct {
+		TransferStreams int `json:"transferStreams"`
+		SSHConnections  int `json:"sshConnections"`
+	}
+	update := func(fields string) (int, streams) {
+		t.Helper()
+		body := fmt.Sprintf(`{"name":"seedbox","host":%q,"username":""%s}`, stub.URL, fields)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPut, fmt.Sprintf("/api/instances/%d", instance.ID), strings.NewReader(body)))
+		var got streams
+		if rec.Code == http.StatusOK {
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		}
+		return rec.Code, got
+	}
+
+	code, got := update("")
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, streams{TransferStreams: 4, SSHConnections: 4}, got, "an instance starts with four streams on four connections")
+
+	code, got = update(`,"transferStreams":12,"sshConnections":3`)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, streams{TransferStreams: 12, SSHConnections: 3}, got)
+
+	code, got = update(`,"tlsSkipVerify":true`)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, streams{TransferStreams: 12, SSHConnections: 3}, got, "an update without the fields keeps the stored values")
+
+	for _, bad := range []string{`"transferStreams":0`, `"transferStreams":33`, `"sshConnections":0`, `"sshConnections":9`} {
+		code, _ = update("," + bad)
+		require.Equal(t, http.StatusBadRequest, code, bad)
+	}
+	stored, err := instanceStore.Get(t.Context(), instance.ID)
+	require.NoError(t, err)
+	require.Equal(t, streams{TransferStreams: 12, SSHConnections: 3}, streams{stored.TransferStreams, stored.SSHConnections})
+}
+
 func TestUpdateInstanceKeepsThePublicPeerAddress(t *testing.T) {
 	stub := qbtstub.New(t, t.TempDir())
 	stub.ListenPort = 51413

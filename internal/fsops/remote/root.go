@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/pkg/sftp"
 
@@ -24,7 +25,10 @@ const (
 	rootFileMode fs.FileMode = 0o664
 )
 
-var _ fsops.RootOpener = (*Backend)(nil)
+var (
+	_ fsops.RootOpener                 = (*Backend)(nil)
+	_ fsops.RootLstaterWithoutIdentity = (*root)(nil)
+)
 
 func (b *Backend) OpenRoot(ctx context.Context, dir string) (fsops.Root, error) {
 	client, err := b.client(ctx)
@@ -52,45 +56,100 @@ type root struct {
 }
 
 func (r *root) open(ctx context.Context, op, name string) (*sftp.Client, string, error) {
-	if err := hardlinktree.ValidateRelativePath(fsops.SlashPaths, name); err != nil {
-		return nil, "", pathError(op, name, err)
-	}
-	client, err := r.b.client(ctx)
+	client, _, err := r.walk(ctx, op, false, name)
 	if err != nil {
 		return nil, "", err
-	}
-	folder := r.dir
-	for part := range strings.SplitSeq(path.Dir(name), "/") {
-		if part == "." {
-			break
-		}
-		folder = path.Join(folder, part)
-		fi, err := lstat(ctx, client, folder)
-		if errors.Is(err, fs.ErrNotExist) {
-			break
-		}
-		if err != nil {
-			return nil, "", err
-		}
-		if !fi.IsDir() {
-			return nil, "", pathError(op, folder, errors.New("not a folder"))
-		}
 	}
 	return client, path.Join(r.dir, name), nil
 }
 
+func (r *root) look(ctx context.Context, op, name string) (*sftp.Client, string, os.FileInfo, error) {
+	client, fi, err := r.walk(ctx, op, true, name)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return client, path.Join(r.dir, name), fi, nil
+}
+
+func (r *root) walk(ctx context.Context, op string, withFile bool, names ...string) (*sftp.Client, os.FileInfo, error) {
+	for _, name := range names {
+		if err := hardlinktree.ValidateRelativePath(fsops.SlashPaths, name); err != nil {
+			return nil, nil, pathError(op, name, err)
+		}
+	}
+	client, err := r.b.client(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var paths []string
+	index := map[string]int{}
+	chains := make([][]int, len(names))
+	for i, name := range names {
+		folder := r.dir
+		for part := range strings.SplitSeq(path.Dir(name), "/") {
+			if part == "." {
+				break
+			}
+			folder = path.Join(folder, part)
+			at, ok := index[folder]
+			if !ok {
+				at = len(paths)
+				index[folder] = at
+				paths = append(paths, folder)
+			}
+			chains[i] = append(chains[i], at)
+		}
+	}
+	if withFile {
+		paths = append(paths, path.Join(r.dir, names[0]))
+	}
+	infos, errs := lstatAll(ctx, client, paths)
+	for _, chain := range chains {
+		for _, at := range chain {
+			if errors.Is(errs[at], fs.ErrNotExist) {
+				break
+			}
+			if errs[at] != nil {
+				return nil, nil, errs[at]
+			}
+			if !infos[at].IsDir() {
+				return nil, nil, pathError(op, paths[at], errors.New("not a folder"))
+			}
+		}
+	}
+	if !withFile {
+		return client, nil, nil
+	}
+	last := len(paths) - 1
+	return client, infos[last], errs[last]
+}
+
+func lstatAll(ctx context.Context, client *sftp.Client, paths []string) ([]os.FileInfo, []error) {
+	infos := make([]os.FileInfo, len(paths))
+	errs := make([]error, len(paths))
+	var wg sync.WaitGroup
+	for i, p := range paths {
+		wg.Go(func() { infos[i], errs[i] = lstat(ctx, client, p) })
+	}
+	wg.Wait()
+	return infos, errs
+}
+
 func (r *root) Lstat(ctx context.Context, name string) (*fsops.LstatInfo, error) {
-	client, p, err := r.open(ctx, "lstat", name)
+	info, err := r.LstatWithoutIdentity(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	fi, err := lstat(ctx, client, p)
-	if err != nil {
-		return nil, err
-	}
-	info := &fsops.LstatInfo{FileInfo: fileInfo(fi, p)}
 	r.b.setIdentity(ctx, info, false)
 	return info, nil
+}
+
+func (r *root) LstatWithoutIdentity(ctx context.Context, name string) (*fsops.LstatInfo, error) {
+	_, p, fi, err := r.look(ctx, "lstat", name)
+	if err != nil {
+		return nil, err
+	}
+	return &fsops.LstatInfo{FileInfo: fileInfo(fi, p)}, nil
 }
 
 func (r *root) Create(ctx context.Context, name string) (fsops.FileWriter, error) {
@@ -113,11 +172,7 @@ func (r *root) Create(ctx context.Context, name string) (fsops.FileWriter, error
 }
 
 func (r *root) OpenWrite(ctx context.Context, name string, offset int64) (fsops.FileWriter, error) {
-	client, p, err := r.open(ctx, "open", name)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := lstat(ctx, client, p)
+	_, p, fi, err := r.look(ctx, "open", name)
 	if err != nil {
 		return nil, err
 	}
@@ -128,14 +183,11 @@ func (r *root) OpenWrite(ctx context.Context, name string, offset int64) (fsops.
 }
 
 func (r *root) RenameNoReplace(ctx context.Context, oldName, newName string) error {
-	client, oldPath, err := r.open(ctx, "rename", oldName)
+	client, _, err := r.walk(ctx, "rename", false, oldName, newName)
 	if err != nil {
 		return err
 	}
-	_, newPath, err := r.open(ctx, "rename", newName)
-	if err != nil {
-		return err
-	}
+	oldPath, newPath := path.Join(r.dir, oldName), path.Join(r.dir, newName)
 	if _, ok := client.HasExtension(sshpool.HardlinkExtension); ok {
 		if err := awaitMutation(ctx, func() error { return client.Link(oldPath, newPath) }); err == nil {
 			return unlink(ctx, client, oldPath, false)
@@ -156,14 +208,11 @@ func (r *root) RenameNoReplace(ctx context.Context, oldName, newName string) err
 }
 
 func (r *root) Link(ctx context.Context, oldName, newName string) error {
-	client, oldPath, err := r.open(ctx, "link", oldName)
+	client, _, err := r.walk(ctx, "link", false, oldName, newName)
 	if err != nil {
 		return err
 	}
-	_, newPath, err := r.open(ctx, "link", newName)
-	if err != nil {
-		return err
-	}
+	oldPath, newPath := path.Join(r.dir, oldName), path.Join(r.dir, newName)
 	if _, ok := client.HasExtension(sshpool.HardlinkExtension); !ok {
 		return pathError("link", newPath, fmt.Errorf("%w: server does not advertise %s", fsops.ErrUnsupported, sshpool.HardlinkExtension))
 	}
@@ -180,11 +229,7 @@ func (r *root) Link(ctx context.Context, oldName, newName string) error {
 }
 
 func (r *root) Remove(ctx context.Context, name string) error {
-	client, p, err := r.open(ctx, "remove", name)
-	if err != nil {
-		return err
-	}
-	fi, err := lstat(ctx, client, p)
+	client, p, fi, err := r.look(ctx, "remove", name)
 	if err != nil {
 		return err
 	}

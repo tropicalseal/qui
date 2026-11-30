@@ -35,7 +35,12 @@ export interface Instance {
   reannounceSettings: InstanceReannounceSettings
   publicPeerAddress?: string
   resolvedPublicPeerAddress?: string
+  transferStreams: number
+  sshConnections: number
 }
+
+export const MAX_TRANSFER_STREAMS = 32
+export const MAX_SSH_CONNECTIONS = 8
 
 export type SSHTier = "sftp" | "exec"
 
@@ -93,6 +98,8 @@ export interface InstanceFormData {
   fallbackToRegularMode?: boolean
   reannounceSettings: InstanceReannounceSettings
   publicPeerAddress?: string
+  transferStreams?: number
+  sshConnections?: number
 }
 
 export interface InstanceReannounceSettings {

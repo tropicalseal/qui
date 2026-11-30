@@ -2356,6 +2356,13 @@
     "noResolvedAddress": "qui ne peut pas encore déterminer d'adresse",
     "description": "L'adresse et le port par lesquels les autres clients BitTorrent atteignent ce qBittorrent, pour les Transferts et les Partages. Laissez vide pour utiliser l'adresse que qui déduit de qBittorrent à chaque utilisation. Définissez-la quand qBittorrent tourne dans Docker ou derrière un NAT."
   },
+  "transferStreams": {
+    "streamsLabel": "Flux de transfert",
+    "streamsDescription": "Combien de parties d'un Transfert vers ou depuis cette instance qui copie à la fois par SSH. Plus de flux remplissent un lien rapide au long temps aller-retour, et utilisent plus de mémoire pendant la copie.",
+    "connectionsLabel": "Connexions SSH",
+    "connectionsDescription": "Combien de connexions SSH qui ouvre au plus vers cette instance pour les flux. Chaque connexion a sa propre part du réseau et son propre cœur de processeur sur le serveur. Les flux au-delà de ce nombre partagent les connexions. Baissez-le quand l'hôte limite ou signale les connexions.",
+    "outOfRange": "Saisissez un nombre entier de 1 à {{max}}"
+  },
   "mark": {
     "picker": {
       "title": "Icône de {{name}}",

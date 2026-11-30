@@ -2309,6 +2309,13 @@
     "noResolvedAddress": "qui 暂时无法确定地址",
     "description": "其他 BitTorrent 客户端访问此 qBittorrent 所用的地址和端口，用于转移和分享。留空则每次使用时由 qui 从 qBittorrent 推断地址。当 qBittorrent 运行在 Docker 中或位于 NAT 之后时，请设置此项。"
   },
+  "transferStreams": {
+    "streamsLabel": "转移流数",
+    "streamsDescription": "qui 通过 SSH 同时复制的、进出此实例的转移的分块数量。流越多，越能跑满往返时间长的高速链路，复制时也占用越多内存。",
+    "connectionsLabel": "SSH 连接数",
+    "connectionsDescription": "qui 为这些流向此实例最多打开的 SSH 登录数。每个连接各自占一份网络带宽，并在服务器上各用一个 CPU 核心。超出此数的流共用这些连接。当主机限制或标记登录时，请调低此值。",
+    "outOfRange": "请输入 1 到 {{max}} 之间的整数"
+  },
   "mark": {
     "picker": {
       "title": "{{name}} 的图标",

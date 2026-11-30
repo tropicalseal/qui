@@ -246,6 +246,8 @@ var expectedSchema = map[string][]columnSpec{
 		{Name: "ssh_tier", Type: "TEXT"},
 		{Name: "ssh_hardlink", Type: "BOOLEAN"},
 		{Name: "public_peer_address", Type: "TEXT"},
+		{Name: "transfer_streams", Type: "INTEGER"},
+		{Name: "ssh_connections", Type: "INTEGER"},
 	},
 	"licenses": {
 		{Name: "id", Type: "INTEGER", PrimaryKey: true},

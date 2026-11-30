@@ -36,19 +36,41 @@ func cannotLook(instance string, err error) error {
 	return temporary("qui cannot look for a file in the way on %s: %w", instance, err)
 }
 
+type look struct {
+	name string
+	info *fsops.LstatInfo
+	err  error
+}
+
+func (j *job) lookAll(ctx context.Context, names []string) []look {
+	looks := make([]look, len(names))
+	_ = atOnce(len(names), func(i int) error {
+		info, err := j.lstatName(ctx, names[i])
+		looks[i] = look{name: names[i], info: info, err: err}
+		return nil
+	})
+	return looks
+}
+
 func (j *job) findOnTarget(ctx context.Context) error {
+	const perFile = 5
+	names := make([]string, 0, perFile*len(j.files))
 	for _, f := range j.files {
-		for _, name := range []string{j.tempName(f.rel), j.tempName(f.rel) + incompleteExt, j.linkName(f.rel), j.linkName(f.rel) + incompleteExt} {
-			_, err := j.root.Lstat(ctx, name)
+		names = append(names, j.tempName(f.rel), j.tempName(f.rel)+incompleteExt, j.linkName(f.rel), j.linkName(f.rel)+incompleteExt, f.rel)
+	}
+	looks := j.lookAll(ctx, names)
+	for i, f := range j.files {
+		mine := looks[perFile*i : perFile*(i+1)]
+		for _, l := range mine[:perFile-1] {
 			switch {
-			case errors.Is(err, fs.ErrNotExist):
-			case err != nil:
-				return cannotLook(j.target.Name, err)
+			case errors.Is(l.err, fs.ErrNotExist):
+			case l.err != nil:
+				return cannotLook(j.target.Name, l.err)
 			default:
-				return j.inTheWay(name)
+				return j.inTheWay(l.name)
 			}
 		}
-		info, err := j.root.Lstat(ctx, f.rel)
+		info, err := mine[perFile-1].info, mine[perFile-1].err
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			continue
@@ -181,26 +203,32 @@ func readAt(ctx context.Context, files fsops.Backend, name string, offset int64,
 }
 
 func (j *job) link(ctx context.Context, p *part) error {
+	var onTarget []string
 	for _, f := range p.plan {
-		if !f.onTarget {
-			continue
+		if f.onTarget {
+			onTarget = append(onTarget, p.rel(f))
 		}
-		err := j.root.Link(ctx, p.rel(f), j.linkName(p.rel(f)))
+	}
+	return atOnce(len(onTarget), func(i int) error {
+		rel := onTarget[i]
+		err := j.root.Link(ctx, rel, j.linkName(rel))
 		if errors.Is(err, fsops.ErrConnectionLost) {
-			return temporary("qui cannot link %s on %s: %w", p.rel(f), j.target.Name, targetError{err})
+			return temporary("qui cannot link %s on %s: %w", rel, j.target.Name, targetError{err})
 		}
 		if err != nil {
 			return permanent("Conflict: qui cannot check the file at %s on %s, because it cannot make a hardlink there: %v",
-				j.targetPath(p.rel(f)), j.target.Name, err)
+				j.targetPath(rel), j.target.Name, err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (j *job) unlink(ctx context.Context, p *part) {
+	var names []string
 	for _, f := range p.plan {
 		if f.onTarget {
-			j.remove(ctx, j.linkName(p.rel(f)), j.linkName(p.rel(f))+incompleteExt)
+			names = append(names, j.linkName(p.rel(f)), j.linkName(p.rel(f))+incompleteExt)
 		}
 	}
+	j.remove(ctx, names...)
 }

@@ -54,6 +54,10 @@ type StreamWriter interface {
 	WriteFrom(r io.Reader) (int64, error)
 }
 
+type RangeReader interface {
+	OpenReadAhead(ctx context.Context, path string, offset, length, depth int64) (io.ReadCloser, error)
+}
+
 type Connector interface {
 	Connections(ctx context.Context, n int) ([]Backend, error)
 }

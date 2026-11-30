@@ -60,6 +60,8 @@ function makeInstance(overrides: Partial<Instance> = {}): Instance {
     hardlinkDirPreset: "flat",
     useReflinks: false,
     fallbackToRegularMode: false,
+    transferStreams: 4,
+    sshConnections: 4,
     sortOrder: 0,
     isActive: true,
     reannounceSettings: {

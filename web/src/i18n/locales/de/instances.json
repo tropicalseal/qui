@@ -2356,6 +2356,13 @@
     "noResolvedAddress": "qui kann noch keine Adresse ermitteln",
     "description": "Die Adresse und der Port, unter denen andere BitTorrent-Clients dieses qBittorrent erreichen, für Transfers und Freigaben. Lass das Feld leer, damit qui die Adresse bei jeder Verwendung aus qBittorrent ermittelt. Setze sie, wenn qBittorrent in Docker oder hinter NAT läuft."
   },
+  "transferStreams": {
+    "streamsLabel": "Transfer-Streams",
+    "streamsDescription": "Wie viele Teile eines Transfers zu oder von dieser Instanz qui gleichzeitig über SSH kopiert. Mehr Streams füllen eine schnelle Leitung mit langer Umlaufzeit und brauchen beim Kopieren mehr Speicher.",
+    "connectionsLabel": "SSH-Verbindungen",
+    "connectionsDescription": "Wie viele SSH-Anmeldungen qui für die Streams höchstens zu dieser Instanz öffnet. Jede Verbindung bekommt ihren eigenen Anteil am Netz und einen eigenen CPU-Kern auf dem Server. Die Streams über dieser Zahl teilen sich die Verbindungen. Senke den Wert, wenn der Host Anmeldungen begrenzt oder meldet.",
+    "outOfRange": "Gib eine ganze Zahl von 1 bis {{max}} ein"
+  },
   "mark": {
     "picker": {
       "title": "Symbol für {{name}}",

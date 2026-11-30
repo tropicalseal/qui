@@ -98,7 +98,7 @@ func (j *job) findOnTargetAgain(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		info, err := j.root.Lstat(ctx, f.rel)
+		info, err := j.lstatName(ctx, f.rel)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			if made {
@@ -194,8 +194,8 @@ func (j *job) useRecordedNames(parts []*part) (renamed bool) {
 
 func (j *job) ownTemp(ctx context.Context, f *groupFile) (int64, bool, error) {
 	temp := j.tempName(f.rel)
-	info, err := j.root.Lstat(ctx, temp)
-	marked, markedErr := j.root.Lstat(ctx, temp+incompleteExt)
+	info, err := j.lstatName(ctx, temp)
+	marked, markedErr := j.lstatName(ctx, temp+incompleteExt)
 	for _, e := range []error{err, markedErr} {
 		if e != nil && !errors.Is(e, fs.ErrNotExist) {
 			return 0, false, cannotLook(j.target.Name, e)
@@ -362,7 +362,7 @@ func (j *job) placedFiles(ctx context.Context) ([]string, error) {
 
 func (j *job) absent(ctx context.Context, names ...string) bool {
 	for _, name := range names {
-		if _, err := j.root.Lstat(ctx, name); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := j.lstatName(ctx, name); !errors.Is(err, fs.ErrNotExist) {
 			return false
 		}
 	}
