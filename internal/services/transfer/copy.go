@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // BitTorrent v1 pieces are SHA-1
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/bits"
@@ -20,7 +21,15 @@ import (
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/sftptrace"
 )
+
+func traceChannel(v any) string {
+	if t, ok := v.(interface{ TraceChannel() int64 }); ok {
+		return fmt.Sprint(t.TraceChannel())
+	}
+	return "local"
+}
 
 const incompleteExt = ".!qB"
 
@@ -61,6 +70,7 @@ type copier struct {
 }
 
 type stream struct {
+	id        int64
 	c         *copier
 	src       fsops.Backend
 	dst       fsops.Root
@@ -120,31 +130,43 @@ func (j *job) copy(ctx context.Context) error {
 	if j.made == nil {
 		j.made = map[*groupFile]int64{}
 	}
+	t0 := sftptrace.Now()
 	if err := j.linkCopies(ctx); err != nil {
 		return err
 	}
+	sftptrace.Span("c.links", t0, 0, 0, "")
 	runs, total, all := j.runs()
 	j.meter.set(all-total, all)
+	t0 = sftptrace.Now()
 	conns, err := c.connections(ctx, total)
 	if err != nil {
 		return err
 	}
+	sftptrace.Span("c.connections", t0, 0, int64(len(conns)), "")
 	tasks := split(runs, total, len(conns))
+	t0 = sftptrace.Now()
 	if err := c.create(ctx, tasks); err != nil {
 		return err
 	}
+	sftptrace.Span("c.create", t0, 0, int64(len(tasks)), "")
 	c.work.queue = tasks
+	t0 = sftptrace.Now()
 	g, streamCtx := errgroup.WithContext(ctx)
 	for _, conn := range conns {
-		s := &stream{c: c, src: conn.src, dst: conn.dst, reads: map[string]*reading{}, open: map[*groupFile]*open{}, dirty: map[*groupFile]struct{}{}, confirmed: true}
+		s := &stream{id: sftptrace.ID(), c: c, src: conn.src, dst: conn.dst, reads: map[string]*reading{}, open: map[*groupFile]*open{}, dirty: map[*groupFile]struct{}{}, confirmed: true}
 		g.Go(func() error { return s.run(streamCtx) })
 	}
 	if err := g.Wait(); err != nil {
 		return err
 	}
+	sftptrace.Span("c.streams", t0, 0, total, "")
+	t0 = sftptrace.Now()
 	if err := c.check(ctx); err != nil {
 		return err
 	}
+	sftptrace.Span("c.finalcheck", t0, 0, 0, "")
+	t0 = sftptrace.Now()
+	defer func() { sftptrace.Span("c.sizes", t0, 0, 0, "") }()
 	return j.checkSourceSizes(ctx)
 }
 
@@ -385,11 +407,23 @@ func (c *copier) prove(ctx context.Context, pending []copied, confirmed bool) er
 }
 
 func (c *copier) check(ctx context.Context) error {
+	return c.checkFor(ctx, 0)
+}
+
+func (c *copier) checkFor(ctx context.Context, id int64) error {
+	t0 := sftptrace.Now()
 	c.checks.Lock()
 	defer c.checks.Unlock()
+	sftptrace.Span("s.checkwait", t0, id, 0, "")
+	t0 = sftptrace.Now()
+	defer func() { sftptrace.Span("s.check", t0, id, 0, "") }()
+	t1 := sftptrace.Now()
 	if err := c.j.checkInstances(ctx); err != nil {
 		return err
 	}
+	sftptrace.Span("s.check.instances", t1, id, 0, "")
+	t1 = sftptrace.Now()
+	defer func() { sftptrace.Span("s.check.source", t1, id, 0, "") }()
 	return c.j.checkSource(ctx)
 }
 
@@ -397,11 +431,19 @@ func (s *stream) run(ctx context.Context) error {
 	for {
 		sp := s.c.take()
 		if sp == nil {
+			sftptrace.Span("s.idle", sftptrace.Now(), s.id, 0, "")
 			return nil
 		}
+		sp.mu.Lock()
+		from := sp.next
+		sp.mu.Unlock()
+		t0 := sftptrace.Now()
 		err := s.task(ctx, sp)
 		s.c.done(sp)
+		sftptrace.Span("s.task", t0, s.id, 0, fmt.Sprintf("%d-%d", from, sp.to))
+		t0 = sftptrace.Now()
 		s.close()
+		sftptrace.Span("s.close", t0, s.id, 0, "")
 		if err != nil {
 			return err
 		}
@@ -426,18 +468,24 @@ func (s *stream) task(ctx context.Context, sp *span) error {
 			s.buf = make([]byte, end-start)
 		}
 		data := s.buf[:end-start]
+		t0 := sftptrace.Now()
 		if err := s.read(ctx, p, start, data); err != nil {
 			return err
 		}
+		sftptrace.Span("s.read", t0, s.id, int64(len(data)), "")
+		t0 = sftptrace.Now()
 		for piece := from; piece < to; piece++ {
 			at := int64(piece)*info.PieceLength - start
 			if err := s.checkPiece(p, piece, data[at:min(at+info.PieceLength, end-start)]); err != nil {
 				return err
 			}
 		}
+		sftptrace.Span("s.hash", t0, s.id, int64(len(data)), "")
+		t0 = sftptrace.Now()
 		if err := s.writeWindow(ctx, p, from, to, data); err != nil {
 			return err
 		}
+		sftptrace.Span("s.write", t0, s.id, int64(len(data)), "")
 		if s.written >= s.c.j.svc.deps.Config.FlushBytes {
 			if err := s.checkpoint(ctx); err != nil {
 				return err
@@ -492,10 +540,12 @@ func (s *stream) readFile(ctx context.Context, f file, name string, r *reading, 
 	}
 	defer func() { <-s.c.files }()
 	if r == nil {
+		t0 := sftptrace.Now()
 		reader, err := s.src.OpenRead(ctx, name, offset)
 		if err != nil {
 			return nil, temporary("qui cannot read %s on %s: %w", f.name, s.c.source, err)
 		}
+		sftptrace.Span("s.openread", t0, s.id, 0, traceChannel(reader))
 		r = &reading{name: name, reader: reader, pos: offset}
 	}
 	n, err := io.ReadFull(r.reader, into)
@@ -591,6 +641,7 @@ func (s *stream) writer(ctx context.Context, f *groupFile, offset int64) (*open,
 		o = nil
 	}
 	if o == nil {
+		t0 := sftptrace.Now()
 		name := s.c.j.tempName(f.rel)
 		w, err := s.dst.OpenWrite(ctx, name, offset)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -599,6 +650,7 @@ func (s *stream) writer(ctx context.Context, f *groupFile, offset int64) (*open,
 		if err != nil {
 			return nil, temporary("qui cannot open %s on %s: %w", name, s.c.target, targetError{err})
 		}
+		sftptrace.Span("s.openwrite", t0, s.id, 0, traceChannel(w))
 		o = &open{writer: w, next: offset}
 		s.open[f] = o
 	}
@@ -606,6 +658,8 @@ func (s *stream) writer(ctx context.Context, f *groupFile, offset int64) (*open,
 }
 
 func (s *stream) finish(f *groupFile) error {
+	t0 := sftptrace.Now()
+	defer func() { sftptrace.Span("s.finish", t0, s.id, 0, "") }()
 	o := s.open[f]
 	delete(s.open, f)
 	delete(s.dirty, f)
@@ -622,6 +676,7 @@ func (s *stream) finish(f *groupFile) error {
 }
 
 func (s *stream) checkpoint(ctx context.Context) error {
+	t0 := sftptrace.Now()
 	for f := range s.dirty {
 		confirmed, err := s.open[f].writer.Flush()
 		if err != nil {
@@ -629,13 +684,16 @@ func (s *stream) checkpoint(ctx context.Context) error {
 		}
 		s.confirmed = s.confirmed && confirmed
 	}
+	sftptrace.Span("s.flush", t0, s.id, int64(len(s.dirty)), "")
 	clear(s.dirty)
 	pending, confirmed := s.pending, s.confirmed
 	s.pending, s.written, s.confirmed = nil, 0, true
+	t0 = sftptrace.Now()
 	if err := s.c.prove(ctx, pending, confirmed); err != nil {
 		return err
 	}
-	return s.c.check(ctx)
+	sftptrace.Span("s.prove", t0, s.id, int64(len(pending)), "")
+	return s.c.checkFor(ctx, s.id)
 }
 
 func (s *stream) close() {

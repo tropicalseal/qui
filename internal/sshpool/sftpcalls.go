@@ -8,12 +8,68 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/autobrr/qui/internal/sftptrace"
 )
+
+var (
+	traceMu    sync.Mutex
+	traceConns = map[*ssh.Client]int64{}
+	traceChans = map[*sftp.Client]int64{}
+)
+
+func TraceChannel(c *sftp.Client) int64 {
+	traceMu.Lock()
+	defer traceMu.Unlock()
+	return traceChans[c]
+}
+
+func traceConn(c *ssh.Client) int64 {
+	traceMu.Lock()
+	defer traceMu.Unlock()
+	id, ok := traceConns[c]
+	if !ok {
+		id = sftptrace.ID()
+		traceConns[c] = id
+	}
+	return id
+}
+
+type traceFrames struct {
+	conn, ch int64
+	dir      string
+	head     [9]byte
+	got      int
+	left     int64
+}
+
+func (f *traceFrames) scan(p []byte) {
+	for len(p) > 0 {
+		if f.got < len(f.head) {
+			n := copy(f.head[f.got:], p)
+			f.got += n
+			p = p[n:]
+			if f.got < len(f.head) {
+				return
+			}
+			length := binary.BigEndian.Uint32(f.head[:4])
+			sftptrace.Packet(f.conn, f.ch, f.dir, f.head[4], binary.BigEndian.Uint32(f.head[5:9]), length)
+			f.left = int64(length) - 5
+		}
+		n := min(int64(len(p)), f.left)
+		f.left -= n
+		p = p[n:]
+		if f.left <= 0 {
+			f.got = 0
+		}
+	}
+}
 
 type sftpCalls struct {
 	running    atomic.Int64
@@ -49,7 +105,8 @@ func newSFTPClient(ctx context.Context, client *ssh.Client, calls *sftpCalls) (*
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = session.Close() })
-	sftpClient, err := startSFTP(session, calls)
+	conn, ch := traceConn(client), sftptrace.ID()
+	sftpClient, err := startSFTP(session, calls, conn, ch)
 	if err != nil {
 		stop()
 		_ = session.Close()
@@ -59,10 +116,14 @@ func newSFTPClient(ctx context.Context, client *ssh.Client, calls *sftpCalls) (*
 		go func() { _ = sftpClient.Close() }()
 		return nil, ctx.Err()
 	}
+	traceMu.Lock()
+	traceChans[sftpClient] = ch
+	traceMu.Unlock()
+	sftptrace.Channel(conn, ch, "sftp")
 	return sftpClient, nil
 }
 
-func startSFTP(session *ssh.Session, calls *sftpCalls) (*sftp.Client, error) {
+func startSFTP(session *ssh.Session, calls *sftpCalls, conn, ch int64) (*sftp.Client, error) {
 	stdin, err := session.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -79,7 +140,7 @@ func startSFTP(session *ssh.Session, calls *sftpCalls) (*sftp.Client, error) {
 		return nil, err
 	}
 	go func() { _, _ = io.Copy(io.Discard, stderr) }()
-	return sftp.NewClientPipe(&answerReader{Reader: stdout, calls: calls}, &requestWriter{WriteCloser: sessionInput{stdin, session}, calls: calls}, sftp.UseConcurrentWrites(true))
+	return sftp.NewClientPipe(&answerReader{Reader: stdout, calls: calls, trace: traceFrames{conn: conn, ch: ch, dir: "ans"}}, &requestWriter{WriteCloser: sessionInput{stdin, session}, calls: calls, trace: traceFrames{conn: conn, ch: ch, dir: "req"}}, sftp.UseConcurrentWrites(true))
 }
 
 type sessionInput struct {
@@ -95,9 +156,13 @@ type requestWriter struct {
 	io.WriteCloser
 	calls  *sftpCalls
 	frames packetFrames
+	trace  traceFrames
 }
 
 func (w *requestWriter) Write(p []byte) (int, error) {
+	if sftptrace.On() {
+		w.trace.scan(p)
+	}
 	if began, _ := w.frames.scan(p); began > 0 {
 		w.calls.began(began)
 	}
@@ -108,10 +173,14 @@ type answerReader struct {
 	io.Reader
 	calls  *sftpCalls
 	frames packetFrames
+	trace  traceFrames
 }
 
 func (r *answerReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
+	if sftptrace.On() {
+		r.trace.scan(p[:n])
+	}
 	if _, ended := r.frames.scan(p[:n]); ended > 0 {
 		r.calls.ended(ended)
 	}
