@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // BitTorrent v1 pieces are SHA-1
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/bits"
@@ -20,7 +21,15 @@ import (
 
 	"github.com/autobrr/qui/internal/fsops"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/sftptrace"
 )
+
+func traceChannel(v any) string {
+	if t, ok := v.(interface{ TraceChannel() int64 }); ok {
+		return fmt.Sprint(t.TraceChannel())
+	}
+	return "local"
+}
 
 const incompleteExt = ".!qB"
 
@@ -65,6 +74,7 @@ type copier struct {
 }
 
 type stream struct {
+	id      int64
 	c       *copier
 	src     fsops.Backend
 	dst     fsops.Root
@@ -123,19 +133,26 @@ func (j *job) copy(ctx context.Context) error {
 	if j.made == nil {
 		j.made = map[*groupFile]int64{}
 	}
+	t0 := sftptrace.Now()
 	if err := j.linkCopies(ctx); err != nil {
 		return err
 	}
+	sftptrace.Span("c.links", t0, 0, 0, "")
 	runs, total, all := j.runs()
 	j.meter.set(all-total, all)
+	t0 = sftptrace.Now()
 	conns, err := c.connections(ctx, total)
 	if err != nil {
 		return err
 	}
+	sftptrace.Span("c.connections", t0, 0, int64(len(conns)), "")
 	tasks := split(runs, total, len(conns))
+	t0 = sftptrace.Now()
 	if err := c.create(ctx, tasks); err != nil {
 		return err
 	}
+	sftptrace.Span("c.create", t0, 0, int64(len(tasks)), "")
+	t0 = sftptrace.Now()
 	c.work.queue = tasks
 	c.startLedger(len(conns))
 	g, streamCtx := errgroup.WithContext(ctx)
@@ -143,7 +160,7 @@ func (j *job) copy(ctx context.Context) error {
 		if !slices.Contains(c.roots, conn.dst) {
 			c.roots = append(c.roots, conn.dst)
 		}
-		s := &stream{c: c, src: conn.src, dst: conn.dst, reads: map[string]*reading{}, open: map[*groupFile]*open{}, dirty: map[*groupFile]string{}}
+		s := &stream{id: sftptrace.ID(), c: c, src: conn.src, dst: conn.dst, reads: map[string]*reading{}, open: map[*groupFile]*open{}, dirty: map[*groupFile]string{}}
 		g.Go(func() error { return s.run(streamCtx) })
 	}
 	if err := g.Wait(); err != nil {
@@ -152,12 +169,19 @@ func (j *job) copy(ctx context.Context) error {
 		}
 		return c.explain(ctx, err)
 	}
+	sftptrace.Span("c.streams", t0, 0, total, "")
+	t0 = sftptrace.Now()
 	if err := c.flush(ctx, c.rest()); err != nil {
 		return err
 	}
+	sftptrace.Span("c.finalflush", t0, 0, 0, "")
+	t0 = sftptrace.Now()
 	if err := c.check(ctx); err != nil {
 		return err
 	}
+	sftptrace.Span("c.finalcheck", t0, 0, 0, "")
+	t0 = sftptrace.Now()
+	defer func() { sftptrace.Span("c.sizes", t0, 0, 0, "") }()
 	return j.checkSourceSizes(ctx)
 }
 
@@ -398,9 +422,11 @@ func (c *copier) prove(ctx context.Context, pending []copied, confirmed bool) er
 }
 
 func (c *copier) check(ctx context.Context) error {
-	if err := c.checkInstances(ctx); err != nil {
+	if err := c.checkInstances(ctx, 0); err != nil {
 		return err
 	}
+	t0 := sftptrace.Now()
+	defer func() { sftptrace.Span("s.check.source", t0, 0, 0, "") }()
 	return c.j.checkSource(ctx)
 }
 
@@ -411,9 +437,13 @@ func (c *copier) explain(ctx context.Context, err error) error {
 	return cmp.Or(c.check(ctx), err)
 }
 
-func (c *copier) checkInstances(ctx context.Context) error {
+func (c *copier) checkInstances(ctx context.Context, id int64) error {
+	t0 := sftptrace.Now()
 	c.checks.Lock()
 	defer c.checks.Unlock()
+	sftptrace.Span("s.checkwait", t0, id, 0, "")
+	t0 = sftptrace.Now()
+	defer func() { sftptrace.Span("s.check.instances", t0, id, 0, "") }()
 	return c.j.checkInstances(ctx)
 }
 
@@ -421,12 +451,20 @@ func (s *stream) run(ctx context.Context) error {
 	for {
 		sp := s.c.take()
 		if sp == nil {
+			sftptrace.Span("s.idle", sftptrace.Now(), s.id, 0, "")
 			s.c.leave(s, true)
 			return nil
 		}
+		sp.mu.Lock()
+		from := sp.next
+		sp.mu.Unlock()
+		t0 := sftptrace.Now()
 		err := s.task(ctx, sp)
 		s.c.done(sp)
+		sftptrace.Span("s.task", t0, s.id, 0, fmt.Sprintf("%d-%d", from, sp.until()))
+		t0 = sftptrace.Now()
 		s.close()
+		sftptrace.Span("s.close", t0, s.id, 0, "")
 		if err != nil {
 			s.c.leave(s, false)
 			return err
@@ -452,18 +490,24 @@ func (s *stream) task(ctx context.Context, sp *span) error {
 			s.buf = make([]byte, end-start)
 		}
 		data := s.buf[:end-start]
+		t0 := sftptrace.Now()
 		if err := s.read(ctx, p, start, data, min(int64(sp.until())*info.PieceLength, info.TotalLength()), int64(window)*info.PieceLength); err != nil {
 			return err
 		}
+		sftptrace.Span("s.read", t0, s.id, int64(len(data)), "")
+		t0 = sftptrace.Now()
 		for piece := from; piece < to; piece++ {
 			at := int64(piece)*info.PieceLength - start
 			if err := s.checkPiece(p, piece, data[at:min(at+info.PieceLength, end-start)]); err != nil {
 				return err
 			}
 		}
+		sftptrace.Span("s.hash", t0, s.id, int64(len(data)), "")
+		t0 = sftptrace.Now()
 		if err := s.writeWindow(ctx, p, from, to, data); err != nil {
 			return err
 		}
+		sftptrace.Span("s.write", t0, s.id, int64(len(data)), "")
 		if err := s.turn(ctx, end-start); err != nil {
 			return err
 		}
@@ -510,11 +554,13 @@ func (s *stream) readFile(ctx context.Context, f file, name string, r *reading, 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+		t0 := sftptrace.Now()
 		reader, err := s.openRead(ctx, name, offset, length, depth)
 		if err != nil {
 			<-s.c.files
 			return nil, temporary("qui cannot read %s on %s: %w", f.name, s.c.source, err)
 		}
+		sftptrace.Span("s.openread", t0, s.id, length, traceChannel(reader))
 		r = &reading{name: name, reader: reader, pos: offset}
 	}
 	n, err := io.ReadFull(r.reader, into)
@@ -621,6 +667,7 @@ func (s *stream) writer(ctx context.Context, f *groupFile, offset int64) (*open,
 		o = nil
 	}
 	if o == nil {
+		t0 := sftptrace.Now()
 		name := s.c.j.tempName(f.rel)
 		w, err := s.dst.OpenWrite(ctx, name, offset)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -630,6 +677,7 @@ func (s *stream) writer(ctx context.Context, f *groupFile, offset int64) (*open,
 		if err != nil {
 			return nil, temporary("qui cannot open %s on %s: %w", s.c.j.tempName(f.rel), s.c.target, targetError{err})
 		}
+		sftptrace.Span("s.openwrite", t0, s.id, 0, traceChannel(w))
 		o = &open{writer: w, name: name, next: offset}
 		s.open[f] = o
 	}

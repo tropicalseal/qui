@@ -4,8 +4,11 @@
 package transfer
 
 import (
+	"fmt"
 	"slices"
 	"sync"
+
+	"github.com/autobrr/qui/internal/sftptrace"
 )
 
 type span struct {
@@ -70,6 +73,8 @@ func (c *copier) take() *span {
 		return nil
 	}
 	half := &span{p: largest.p, next: largest.next + left/2, to: largest.to}
+	sftptrace.Span("s.split", sftptrace.Now(), 0, int64(largest.to-half.next)*largest.p.src.info.PieceLength,
+		fmt.Sprintf("%d-%d into %d-%d", largest.next, largest.to, half.next, largest.to))
 	largest.to = half.next
 	return c.start(half)
 }

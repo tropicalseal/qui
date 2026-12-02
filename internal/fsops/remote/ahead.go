@@ -9,7 +9,11 @@ import (
 	"io"
 	"os"
 	"sync"
+
+	"github.com/autobrr/qui/internal/sftptrace"
 )
+
+func (a *ahead) TraceChannel() int64 { return a.f.ch }
 
 const (
 	aheadChunk  = 32 << 10
@@ -64,7 +68,9 @@ func (a *ahead) fetch(from, to int64) {
 
 func (a *ahead) read(c *chunk, off int64) {
 	defer close(c.done)
+	t0 := sftptrace.Now()
 	c.n, c.err = a.f.f.ReadAt(c.buf, off)
+	sftptrace.Span("r.readat", t0, a.f.ch, int64(c.n), "")
 	switch {
 	case c.n == len(c.buf):
 		c.err = nil
@@ -84,11 +90,13 @@ func (a *ahead) Read(p []byte) (int, error) {
 			<-a.slots
 			a.cur = nil
 		}
+		t0 := sftptrace.Now()
 		c, ok := <-a.chunks
 		if !ok {
 			return 0, io.EOF
 		}
 		<-c.done
+		sftptrace.Span("r.aheadwait", t0, a.f.ch, int64(c.n), "")
 		a.cur, a.at = c, 0
 	}
 	n := copy(p, a.cur.buf[a.at:a.cur.n])

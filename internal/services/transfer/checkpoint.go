@@ -5,6 +5,7 @@ package transfer
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/autobrr/qui/internal/fsops"
+	"github.com/autobrr/qui/internal/sftptrace"
 )
 
 type ledger struct {
@@ -104,20 +106,26 @@ func (s *stream) turn(ctx context.Context, written int64) error {
 	if !s.c.asks(s, written) {
 		return nil
 	}
+	t0 := sftptrace.Now()
 	if err := s.settle(); err != nil {
 		return err
 	}
+	sftptrace.Span("s.settle", t0, s.id, 0, "")
 	b, lead := s.c.handIn(s)
 	if !lead {
 		return nil
 	}
+	t0 = sftptrace.Now()
 	if err := s.c.flush(ctx, b); err != nil {
 		return err
 	}
-	return s.c.checkInstances(ctx)
+	sftptrace.Span("s.checkpoint", t0, s.id, int64(len(b.pending)), fmt.Sprintf("%d files", len(b.files)))
+	return s.c.checkInstances(ctx, s.id)
 }
 
 func (c *copier) flush(ctx context.Context, b unproven) error {
+	t0 := sftptrace.Now()
+	defer func() { sftptrace.Span("c.flush", t0, 0, int64(len(b.files)), "") }()
 	files := slices.SortedFunc(maps.Keys(b.files), func(x, y *groupFile) int { return strings.Compare(x.rel, y.rel) })
 	confirmed := make([]bool, len(files))
 	err := atOnce(len(files), func(i int) error {
@@ -128,14 +136,18 @@ func (c *copier) flush(ctx context.Context, b unproven) error {
 	if err != nil {
 		return err
 	}
+	t1 := sftptrace.Now()
+	defer func() { sftptrace.Span("c.prove", t1, 0, int64(len(b.pending)), "") }()
 	return c.prove(ctx, b.pending, !slices.Contains(confirmed, false))
 }
 
 func (c *copier) sync(ctx context.Context, root fsops.Root, f *groupFile, name string) (bool, error) {
+	t0 := sftptrace.Now()
 	w, err := root.OpenWrite(ctx, name, 0)
 	if err != nil {
 		return false, temporary("qui cannot open %s on %s: %w", name, c.target, targetError{err})
 	}
+	defer func() { sftptrace.Span("c.sync", t0, 0, 0, traceChannel(w)) }()
 	confirmed, err := w.Flush()
 	if err != nil {
 		_ = w.Close()
@@ -148,6 +160,8 @@ func (c *copier) sync(ctx context.Context, root fsops.Root, f *groupFile, name s
 }
 
 func (s *stream) finish(f *groupFile) error {
+	t0 := sftptrace.Now()
+	defer func() { sftptrace.Span("s.finish", t0, s.id, 0, "") }()
 	o := s.open[f]
 	delete(s.open, f)
 	if err := o.drain(); err != nil {

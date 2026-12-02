@@ -5,11 +5,13 @@ package sshpool
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/sftptrace"
 )
 
 const (
@@ -31,14 +33,22 @@ func (p *Pool) dialEach(ctx context.Context, row *models.Instance, entry *entry,
 		results := make(chan dialed, wave)
 		for range wave {
 			go func() {
+				t0 := sftptrace.Now()
 				x := &extra{own: true}
 				x.calls = &sftpCalls{answered: x.touch}
 				var err error
 				x.client, x.sftp, err = p.open(ctx, row, x.calls)
+				note := "ok"
+				if err != nil {
+					note = err.Error()
+				}
+				sftptrace.Span("p.dial", t0, 0, 0, note)
 				results <- dialed{x: x, err: err}
 			}()
 		}
+		t0 := sftptrace.Now()
 		got, failed, left := gather(results, wave, p.grace)
+		sftptrace.Span("p.wave", t0, 0, int64(wave), fmt.Sprintf("%d up, %d failed, %d late", len(got), len(failed), left))
 		conns = append(conns, got...)
 		errs = append(errs, failed...)
 		if left > 0 {
